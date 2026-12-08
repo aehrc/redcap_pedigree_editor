@@ -1,10 +1,10 @@
 name: PR title lint
 
-# pull_request_target (not pull_request) so this also runs for PRs from forks -
-# safe here since the action only reads the PR title, it never checks out or
-# executes the fork's code.
+# pull_request (not pull_request_target): the action only reads the PR title
+# from the event payload, so the read-only token fork PRs get is enough.
+# GitHub blocks pull_request_target on public repos by default since 2026-12.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, synchronize, reopened]
 
 permissions:
