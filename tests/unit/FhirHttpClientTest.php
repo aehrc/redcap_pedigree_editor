@@ -13,7 +13,7 @@ require_once __DIR__ . '/../../classes/FhirHttpClient.php';
 /** A client whose curl can't complete a request (http_code 0), so it falls back to the stream wrapper. */
 class FallbackFhirHttpClient extends FhirHttpClient
 {
-    /** @var list<array{url: string, options: array<string, mixed>}> */
+    /** @var list<array{url: string, options: array<string, mixed>, ssl: array<string, mixed>}> */
     public array $streamRequests = [];
 
     /** @var array{0: string|false, 1: list<string>} */
@@ -27,11 +27,20 @@ class FallbackFhirHttpClient extends FhirHttpClient
         return $this->curl;
     }
 
+    /** @var list<string> the stream wrapper's warnings for the canned response */
+    public array $streamWarnings = [];
+
     #[\Override]
-    protected function streamRequest(string $fullUrl, array $httpOptions): array
+    protected function streamRequest(string $fullUrl, array $httpOptions, array $sslOptions): array
     {
-        $this->streamRequests[] = ['url' => $fullUrl, 'options' => $httpOptions];
-        return $this->streamResponse;
+        $this->streamRequests[] = ['url' => $fullUrl, 'options' => $httpOptions, 'ssl' => $sslOptions];
+        return [$this->streamResponse[0], $this->streamResponse[1], $this->streamWarnings];
+    }
+
+    /** @return array{0: string|false, 1: list<string>, 2: list<string>} */
+    public function realStreamRequest(string $fullUrl): array
+    {
+        return parent::streamRequest($fullUrl, ['timeout' => 1], []);
     }
 }
 
@@ -158,7 +167,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame('', $client->lastRefusedRedirect());
         $this->assertStringContainsString('(no Location)', $this->logged());
         $this->assertSame(' - the server redirected the request, and redirects are not followed. Enter the URL it'
-            . ' redirects to (the better fix), or tick "' . FhirHttpClient::FOLLOW_SETTING_NAME . '"', $client->refusedRedirectAdvice());
+            . ' redirects to (the better fix), or tick "' . FhirHttpClient::FOLLOW_SETTING_NAME . '"', $client->requestFailureAdvice());
     }
 
     public function testTheNextRequestStartsWithNoRefusedRedirect(): void
@@ -173,7 +182,7 @@ class FhirHttpClientTest extends TestCase
 
         $this->assertNull($client->lastRefusedRedirect());
         $this->assertFalse($client->failedOnRedirect());
-        $this->assertSame('', $client->refusedRedirectAdvice());
+        $this->assertSame('', $client->requestFailureAdvice());
     }
 
     public function testOtherFailuresAreNotRedirects(): void
@@ -211,8 +220,9 @@ class FhirHttpClientTest extends TestCase
 
         $options = FakeCurl::last();
         $this->assertTrue($options[CURLOPT_FOLLOWLOCATION]);
-        $this->assertSame(CURL_REDIR_POST_ALL, $options[CURLOPT_POSTREDIR]);
-        $this->assertSame('POST', $options[CURLOPT_CUSTOMREQUEST]);
+        $this->assertSame(CURL_REDIR_POST_301 | CURL_REDIR_POST_302, $options[CURLOPT_POSTREDIR], 'a 303 makes it a GET');
+        $this->assertTrue($options[CURLOPT_POST]);
+        $this->assertArrayNotHasKey(CURLOPT_CUSTOMREQUEST, $options, 'a custom POST method would stay POST after a 303');
         $this->assertSame('grant_type=client_credentials', $options[CURLOPT_POSTFIELDS]);
         $this->assertSame(['Authorization: Basic eDp5'], $options[CURLOPT_HTTPHEADER]);
     }
@@ -227,7 +237,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertNull($client->lastRefusedRedirect());
         $this->assertTrue($client->failedOnRedirect());
         $this->assertStringContainsString('could not follow the redirects from https://ts.example.test/fhir/metadata to the end', $this->logged());
-        $this->assertStringContainsString("redirects could not be followed to the end", $client->refusedRedirectAdvice('/metadata'));
+        $this->assertStringContainsString("redirects could not be followed to the end", $client->requestFailureAdvice('/metadata'));
     }
 
     // --- the request itself ---
@@ -296,7 +306,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertFalse($client->get(self::SERVER . '/metadata'));
         $this->assertSame([], $client->streamRequests);
         $this->assertNull($client->lastRefusedRedirect());
-        $this->assertStringContainsString('could not be followed to the end', $client->refusedRedirectAdvice('/metadata'));
+        $this->assertStringContainsString('could not be followed to the end', $client->requestFailureAdvice('/metadata'));
     }
 
     public function testTheFallbackRefusesARedirectEvenWhenTheSettingIsTicked(): void
@@ -307,7 +317,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertFalse($client->get('http://ts.example.test/fhir/metadata'));
         $this->assertSame('http://ts.example.test/r4/metadata?x=1', $client->lastRefusedRedirect(), 'resolved against the request');
         $this->assertStringContainsString('never follows redirects', $this->logged());
-        $advice = $client->refusedRedirectAdvice('/metadata');
+        $advice = $client->requestFailureAdvice('/metadata');
         $this->assertStringContainsString("redirected the request to 'http://ts.example.test/r4',", $advice);
         $this->assertStringContainsString("curl extension is unavailable or can't complete the request", $advice);
         $this->assertStringNotContainsString('tick', $advice);
@@ -347,7 +357,7 @@ class FhirHttpClientTest extends TestCase
 
         $this->assertSame(" - the server redirected the request to 'https://ts.example.test/fhir', and redirects are not"
             . ' followed. Enter the URL it redirects to (the better fix), or tick "'
-            . FhirHttpClient::FOLLOW_SETTING_NAME . '"', $client->refusedRedirectAdvice('/metadata'));
+            . FhirHttpClient::FOLLOW_SETTING_NAME . '"', $client->requestFailureAdvice('/metadata'));
     }
 
     public function testTheAdviceOnlyTrimsTheProbesOwnPath(): void
@@ -357,7 +367,7 @@ class FhirHttpClientTest extends TestCase
         $client = new FhirHttpClient(10, false);
         $client->get('http://ts.example.test/fhir/metadata');
 
-        $this->assertStringContainsString("to 'https://ts.example.test/r4',", $client->refusedRedirectAdvice('/metadata'));
+        $this->assertStringContainsString("to 'https://ts.example.test/r4',", $client->requestFailureAdvice('/metadata'));
     }
 
     public function testTheAdviceEscapesTheTarget(): void
@@ -367,7 +377,7 @@ class FhirHttpClientTest extends TestCase
         $client = new FhirHttpClient(10, false);
         $client->get(self::SERVER . '/metadata');
 
-        $advice = $client->refusedRedirectAdvice('/metadata');
+        $advice = $client->requestFailureAdvice('/metadata');
         $this->assertStringNotContainsString('<', $advice);
         $this->assertStringContainsString('"&gt;&lt;script&gt;', $advice);
     }
@@ -380,7 +390,7 @@ class FhirHttpClientTest extends TestCase
         $client = new FhirHttpClient(10, false);
         $client->get(self::SERVER . '/metadata');
 
-        $this->assertStringContainsString("to 'https://elsewhere.test/o'brien/fhir',", $client->refusedRedirectAdvice('/metadata'));
+        $this->assertStringContainsString("to 'https://elsewhere.test/o'brien/fhir',", $client->requestFailureAdvice('/metadata'));
         $this->assertSame('a=1&b=2 &lt;b&gt;', FhirHttpClient::forDialog('a=1&b=2 <b>'));
     }
 
@@ -450,5 +460,175 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame('https://a.test:8443/p?q=1', FhirHttpClient::urlForLogging('https://u:p@a.test:8443/p?q=1'));
         $this->assertSame('https://a.test/p', FhirHttpClient::urlForLogging('https://a.test/p'));
         $this->assertSame('', FhirHttpClient::urlForLogging(null));
+    }
+
+    // --- TLS certificate checks, refusals ---
+
+    public function testByDefaultCurlChecksTheCertificateAndHostName(): void
+    {
+        (new FhirHttpClient(10, false))->get(self::SERVER . '/metadata');
+        $this->assertTrue(FakeCurl::last()[CURLOPT_SSL_VERIFYPEER]);
+        $this->assertSame(2, FakeCurl::last()[CURLOPT_SSL_VERIFYHOST]);
+
+        (new FhirHttpClient(10, false))->post('https://auth.example.test/token', ['grant_type' => 'client_credentials'],
+            'application/x-www-form-urlencoded');
+        $this->assertTrue(FakeCurl::last()[CURLOPT_SSL_VERIFYPEER]);
+        $this->assertSame(2, FakeCurl::last()[CURLOPT_SSL_VERIFYHOST]);
+    }
+
+    public function testWhenSkipIsTickedCurlDoesNotCheckTheCertificate(): void
+    {
+        (new FhirHttpClient(10, false, true))->get(self::SERVER . '/metadata');
+
+        $this->assertFalse(FakeCurl::last()[CURLOPT_SSL_VERIFYPEER]);
+        $this->assertSame(0, FakeCurl::last()[CURLOPT_SSL_VERIFYHOST]);
+    }
+
+    public function testTheFallbackChecksTheCertificateUnlessSkipped(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->streamResponse = ['{}', ['HTTP/1.1 200 OK']];
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame(['verify_peer' => true, 'verify_peer_name' => true], $client->streamRequests[0]['ssl']);
+
+        $skipping = new FallbackFhirHttpClient(10, false, true);
+        $skipping->streamResponse = ['{}', ['HTTP/1.1 200 OK']];
+        $skipping->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded');
+        $this->assertSame(['verify_peer' => false, 'verify_peer_name' => false], $skipping->streamRequests[0]['ssl']);
+    }
+
+    public function testACertificateFailureIsNotRetriedOnTheFallbackAndIsExplained(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->curl = true;
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertSame([], $client->streamRequests, 'not sent again on the fallback');
+        $this->assertTrue($client->failedOnCertificate());
+        $advice = $client->requestFailureAdvice('/metadata');
+        $this->assertStringStartsWith(" - the server's TLS certificate could not be verified", $advice);
+        $this->assertStringContainsString("PHP's CA bundle", $advice);
+        $this->assertStringContainsString('"' . FhirHttpClient::SKIP_TLS_SETTING_NAME . '"', $advice);
+        $this->assertSame(' - the TLS certificate of the Ontology Server could not be verified.', $client->failureReason('Ontology Server'));
+        $this->assertTrue($client->failureNeedsAdmin());
+        $this->assertStringContainsString('could not be verified', $this->logged());
+    }
+
+    public function testAFallbackCertificateFailureIsRecognised(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        // (the warnings PHP 8.3 gives for a self-signed certificate: the last one doesn't name it)
+        $client->streamWarnings = [
+            "file_get_contents(): SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed",
+            'file_get_contents(): Failed to enable crypto',
+            'file_get_contents(https://ts.example.test/fhir/metadata): Failed to open stream: operation failed',
+        ];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertTrue($client->failedOnCertificate());
+    }
+
+    public function testTheFallbackCollectsEveryWarningAndLeavesTheErrorHandlerAsItWas(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $before = set_error_handler(null);
+        restore_error_handler();
+
+        [$content, , $warnings] = $client->realStreamRequest('file:///nonexistent/pedigree-test');
+
+        $this->assertFalse($content);
+        $this->assertNotEmpty($warnings);
+        $this->assertStringContainsString('Failed to open stream', (string) end($warnings));
+        $after = set_error_handler(null);
+        restore_error_handler();
+        $this->assertSame($before, $after);
+    }
+
+    public function testEveryStatusFrom400IsAFailureAndIsNamed(): void
+    {
+        FakeCurl::$response = '{"resourceType":"OperationOutcome"}';
+        $client = new FhirHttpClient(10, false);
+        foreach ([400, 401, 403, 404, 407, 410, 422, 500, 503] as $status) {
+            FakeCurl::$httpCode = $status;
+            $this->assertFalse($client->get(self::SERVER . '/metadata'), (string) $status);
+            $this->assertSame($status, $client->refusedWithStatus());
+        }
+        FakeCurl::$httpCode = 401;
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame(' - the server answered HTTP 401 (check the authentication settings)', $client->requestFailureAdvice('/metadata'));
+        $this->assertSame(' - the Ontology Server refused the request (HTTP 401).', $client->failureReason('Ontology Server'));
+        $this->assertTrue($client->failureNeedsAdmin());
+
+        foreach ([403, 407] as $status) {
+            FakeCurl::$httpCode = $status;
+            $client->get(self::SERVER . '/metadata');
+            $this->assertTrue($client->failureNeedsAdmin(), (string) $status);
+        }
+
+        // (Ontoserver: an unknown code; a search too broad to expand)
+        foreach ([404, 422, 400] as $status) {
+            FakeCurl::$httpCode = $status;
+            $client->get(self::SERVER . '/CodeSystem/$lookup');
+            $this->assertSame(" - the Ontology Server could not answer the request (HTTP $status).", $client->failureReason('Ontology Server'));
+            $this->assertFalse($client->failureNeedsAdmin(), (string) $status);
+        }
+
+        FakeCurl::$httpCode = 200;
+        $this->assertSame('{"resourceType":"OperationOutcome"}', $client->get(self::SERVER . '/metadata'));
+        $this->assertNull($client->refusedWithStatus(), 'reset by the next request');
+        $this->assertSame('', $client->failureReason('Ontology Server'));
+        $this->assertFalse($client->failureNeedsAdmin());
+    }
+
+    public function testAFallbackRefusalIsRecorded(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->streamResponse = [false, ['HTTP/1.1 403 Forbidden']];
+
+        $this->assertFalse($client->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded'));
+        $this->assertSame(403, $client->refusedWithStatus());
+    }
+
+    public function testEachRequestStartsWithoutTheLastOnesCertificateFailure(): void
+    {
+        $client = new FhirHttpClient(10, false);
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        $client->get(self::SERVER . '/metadata');
+
+        FakeCurl::reset();
+        $client->get(self::SERVER . '/metadata');
+        $this->assertFalse($client->failedOnCertificate());
+    }
+
+    public function testCertificateErrorsAndWarnings(): void
+    {
+        foreach ([60, 51, 77] as $errno) {
+            $this->assertTrue(FhirHttpClient::isCertificateError($errno), (string) $errno);
+        }
+        foreach ([0, 6, 7, 28, 35, 58] as $errno) {
+            $this->assertFalse(FhirHttpClient::isCertificateError($errno), (string) $errno);
+        }
+        $this->assertTrue(FhirHttpClient::isCertificateWarning(["file_get_contents(): Peer certificate CN=`*.badssl.com' did not match expected CN=`wrong.host.badssl.com'"]));
+        $this->assertFalse(FhirHttpClient::isCertificateWarning(['file_get_contents(): Failed to enable crypto']));
+        $this->assertSame(401, FhirHttpClient::responseStatus(['HTTP/1.1 401 Unauthorized']));
+        $this->assertNull(FhirHttpClient::responseStatus([]));
+    }
+
+    public function testARefusedRedirectNeedsAnAdmin(): void
+    {
+        FakeCurl::$httpCode = 302;
+        FakeCurl::$redirectUrl = 'https://elsewhere.test/fhir/metadata';
+        $client = new FhirHttpClient(10, false);
+        $client->get(self::SERVER . '/metadata');
+
+        $this->assertSame(' - the Ontology Server redirected the request, and the module did not follow the redirect to the end.',
+            $client->failureReason('Ontology Server'));
+        $this->assertTrue($client->failureNeedsAdmin());
     }
 }

@@ -13,6 +13,11 @@ namespace AEHRC\PedigreeEditorExternalModule;
  *   redirects from the Ontology Server and token endpoint". Otherwise a redirect is a failed
  *   request, so the module only ever talks to the URLs it was configured with.
  * - No CURLOPT_AUTOREFERER: a followed redirect isn't told the URL (and search) it came from.
+ * - TLS certificates (peer and host name) are checked, on both paths, unless the admin ticks "Skip
+ *   TLS certificate checks for the Ontology Server and token endpoint" (core never checks). A
+ *   certificate that can't be verified isn't tried again on the fallback.
+ * - Any status of 400 or above is a failure (core's: only 404, 407 and 5xx).
+ * - A POST is CURLOPT_POST, so a 303 makes it a GET, as HTTP says.
  * - When curl is missing or can't connect (http_code 0, not a timeout), the fallback is this
  *   class's own file_get_contents, which never follows a redirect (core's follows, and the stream
  *   wrapper would send the Authorization header to wherever one points).
@@ -25,6 +30,8 @@ namespace AEHRC\PedigreeEditorExternalModule;
 class FhirHttpClient
 {
     public const FOLLOW_SETTING_NAME = 'Follow HTTP redirects from the Ontology Server and token endpoint';
+
+    public const SKIP_TLS_SETTING_NAME = 'Skip TLS certificate checks for the Ontology Server and token endpoint';
 
     /** @var mixed */
     private $timeout;
@@ -39,13 +46,23 @@ class FhirHttpClient
     /** Whether the latest request followed redirects but curl stopped on one it couldn't follow. */
     private bool $lastRedirectIncomplete = false;
 
+    private bool $skipTls;
+
+    /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
+    private bool $lastTlsFailure = false;
+
+    /** The latest request's status, if the server refused it (400 or above), else null. */
+    private ?int $lastHttpStatus = null;
+
     /**
      * @param mixed $timeout seconds; bounds both the connection and the whole request
+     * @param bool $skipTls the admin ticked "Skip TLS certificate checks..." (false: check)
      */
-    public function __construct($timeout, bool $followRedirects)
+    public function __construct($timeout, bool $followRedirects, bool $skipTls = false)
     {
         $this->timeout = $timeout;
         $this->followRedirects = $followRedirects;
+        $this->skipTls = $skipTls;
     }
 
     /**
@@ -54,7 +71,7 @@ class FhirHttpClient
      */
     public function get(string $fullUrl, array $headers = [])
     {
-        $this->resetRedirectState();
+        $this->resetRequestState();
         $result = $this->curlRequest($fullUrl, $headers, null, null);
         if ($result !== null) {
             return $result;
@@ -79,7 +96,7 @@ class FhirHttpClient
      */
     public function post(string $fullUrl, $postData, string $contentType, array $headers = [])
     {
-        $this->resetRedirectState();
+        $this->resetRequestState();
         if (!is_array($postData)) {
             $paramString = $postData;
         } elseif ($contentType === 'application/json') {
@@ -128,14 +145,67 @@ class FhirHttpClient
         return $this->lastRefusedRedirect !== null || $this->lastRedirectIncomplete;
     }
 
-    /**
-     * For a settings-check error: if the latest request failed because of a redirect, where it
-     * pointed and how to fix it (starting " - "), else ''. $probeSuffix is the path the check added
-     * to the configured URL (e.g. '/metadata'): it is taken off the target, so the URL shown is the
-     * one to enter. The target comes from the remote server, so it is escaped.
-     */
-    public function refusedRedirectAdvice(string $probeSuffix = ''): string
+    /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
+    public function failedOnCertificate(): bool
     {
+        return $this->lastTlsFailure;
+    }
+
+    /** The latest request's status, if the server refused it (400 or above), else null. */
+    public function refusedWithStatus(): ?int
+    {
+        return $this->lastHttpStatus;
+    }
+
+    /**
+     * For the browser: why the latest request failed (starting " - "), if it was a certificate, a
+     * status of 400 or above or a redirect, else ''. See failureNeedsAdmin() for who can fix it.
+     */
+    public function failureReason(string $server): string
+    {
+        if ($this->lastTlsFailure) {
+            return " - the TLS certificate of the $server could not be verified.";
+        }
+        if ($this->lastHttpStatus !== null) {
+            return $this->failureNeedsAdmin()
+                ? " - the $server refused the request (HTTP {$this->lastHttpStatus})."
+                : " - the $server could not answer the request (HTTP {$this->lastHttpStatus}).";
+        }
+        if ($this->failedOnRedirect()) {
+            return " - the $server redirected the request, and the module did not follow the redirect to the end.";
+        }
+        return '';
+    }
+
+    /**
+     * Whether the latest request failed in a way only an administrator can fix: a certificate, a
+     * redirect, or a 401, 403 or 407 (credentials, proxy). Any other 4xx is the server's answer
+     * about that request (Ontoserver: 404 for an unknown code, 422 for a search too broad).
+     */
+    public function failureNeedsAdmin(): bool
+    {
+        return $this->lastTlsFailure || $this->failedOnRedirect()
+            || in_array($this->lastHttpStatus, [401, 403, 407], true);
+    }
+
+    /**
+     * For a settings-check error: why the latest request failed and how to fix it (starting " - "),
+     * if it was a redirect, a certificate or a refusal, else ''. $probeSuffix is the path the check
+     * added to the configured URL (e.g. '/metadata'): it is taken off a redirect target, so the URL
+     * shown is the one to enter. The target comes from the remote server, so it is escaped.
+     */
+    public function requestFailureAdvice(string $probeSuffix = ''): string
+    {
+        if ($this->lastTlsFailure) {
+            return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
+                . ' certificate authority, expired, or for another host name). Give the server a certificate from a public'
+                . " certificate authority, add its certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile),"
+                . ' or tick "' . self::SKIP_TLS_SETTING_NAME . '"';
+        }
+        if ($this->lastHttpStatus !== null) {
+            return ' - the server answered HTTP ' . $this->lastHttpStatus
+                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '');
+        }
         if ($this->lastRedirectIncomplete) {
             return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
                 . ' or https, or to a server that did not answer). Enter the URL they end at';
@@ -162,9 +232,9 @@ class FhirHttpClient
      *
      * @param list<string> $headers
      * @param string|null $paramString the body, for a POST; null for a GET
-     * @return string|false|null the body; false on a definite failure (404, 407, 5xx, or a redirect
-     *   not followed); null if curl is unavailable or couldn't complete the request (http_code 0),
-     *   so the caller falls back, as core does
+     * @return string|false|null the body; false on a definite failure (a status of 400 or above, a
+     *   redirect not followed, a timeout, or a certificate that couldn't be verified); null if curl is
+     *   unavailable or couldn't connect (http_code 0), so the caller falls back, as core does
      */
     private function curlRequest(string $fullUrl, array $headers, ?string $paramString, ?string $contentType)
     {
@@ -183,17 +253,19 @@ class FhirHttpClient
                 curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
             }
             if ($isPost) {
-                // (a POST stays a POST, body and all: on a 301/302/303 libcurl would otherwise drop the
-                // body but keep CURLOPT_CUSTOMREQUEST's POST, so a token request would arrive empty)
-                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_ALL);
+                // (a POST stays a POST, body and all, on a 301 or 302, as browsers don't but a token request
+                // needs; on a 303 libcurl makes it a GET, as HTTP says; 307 and 308 keep it anyway)
+                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302);
             }
         }
-        curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, false);
+        curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, !$this->skipTls);
+        curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, $this->skipTls ? 0 : 2);
         curl_setopt($curl, CURLOPT_VERBOSE, 0);
         curl_setopt($curl, CURLOPT_URL, $fullUrl);
         curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
         if ($isPost) {
-            curl_setopt($curl, CURLOPT_CUSTOMREQUEST, 'POST');
+            // (CURLOPT_POST, not a custom POST method, so libcurl can make a 303 a GET)
+            curl_setopt($curl, CURLOPT_POST, true);
             curl_setopt($curl, CURLOPT_POSTFIELDS, $paramString);
         } else {
             curl_setopt($curl, CURLOPT_HTTPGET, true);
@@ -232,7 +304,9 @@ class FhirHttpClient
                 . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
-        if ($status === 404 || $status === 407 || $status >= 500) {
+        if ($status >= 400) {
+            $this->lastHttpStatus = $status;
+            error_log('PedigreeEditorExternalModule: ' . self::urlForLogging($fullUrl) . ' answered HTTP ' . $status);
             return false;
         }
         if ($status !== 0) {
@@ -241,6 +315,13 @@ class FhirHttpClient
         if ($error === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
             error_log('PedigreeEditorExternalModule: no answer from ' . self::urlForLogging($fullUrl) . ' within ' . $this->timeout . ' seconds');
+            return false;
+        }
+        if (self::isCertificateError($error)) {
+            // (the fallback checks the certificate too, so it would only fail again)
+            $this->lastTlsFailure = true;
+            error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+                . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             return false;
         }
         if ($this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0) {
@@ -261,7 +342,8 @@ class FhirHttpClient
 
     /**
      * The file_get_contents fallback, which never follows a redirect (follow_location 0), whatever
-     * the setting says: the stream wrapper would send the Authorization header with it.
+     * the setting says: the stream wrapper would send the Authorization header with it. It checks
+     * the certificate unless skipped, and records a refusal (400 or above) or a certificate failure.
      *
      * @param array<string, mixed> $httpOptions the stream context's http options so far
      * @return array{0: string|false, 1: list<string>} the body (false on failure) and the response's header lines
@@ -281,26 +363,53 @@ class FhirHttpClient
                     . 'Proxy-Authorization: Basic ' . base64_encode(PROXY_USERNAME_PASSWORD) . "\r\n";
             }
         }
-        return $this->streamRequest($fullUrl, $httpOptions);
+        [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions,
+            ['verify_peer' => !$this->skipTls, 'verify_peer_name' => !$this->skipTls]);
+        if ($content === false) {
+            $status = self::responseStatus($responseHeaders);
+            if ($status !== null && $status >= 400) {
+                $this->lastHttpStatus = $status;
+                error_log('PedigreeEditorExternalModule: ' . self::urlForLogging($fullUrl) . ' answered HTTP ' . $status);
+            } elseif (self::isCertificateWarning($warnings)) {
+                $this->lastTlsFailure = true;
+                error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+                    . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
+            }
+        }
+        return [$content, $responseHeaders];
     }
 
     /**
-     * file_get_contents() with these stream context http options. (A seam for tests.)
+     * file_get_contents() with these stream context http and ssl options, and every warning it
+     * raised: a certificate failure is an early one, before "Failed to open stream", so
+     * error_get_last() can't see it. (A seam for tests.)
      *
      * @param array<string, mixed> $httpOptions
-     * @return array{0: string|false, 1: list<string>} the body (false on failure) and the response's header lines
+     * @param array<string, mixed> $sslOptions
+     * @return array{0: string|false, 1: list<string>, 2: list<string>} the body (false on failure), the response's header lines, the warnings
      */
-    protected function streamRequest(string $fullUrl, array $httpOptions): array
+    protected function streamRequest(string $fullUrl, array $httpOptions, array $sslOptions): array
     {
-        $content = @file_get_contents($fullUrl, false, stream_context_create(['http' => $httpOptions]));
-        return [$content, $http_response_header ?? []];
+        $warnings = [];
+        set_error_handler(static function (int $level, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+            return true;
+        });
+        try {
+            $content = file_get_contents($fullUrl, false, stream_context_create(['http' => $httpOptions, 'ssl' => $sslOptions]));
+        } finally {
+            restore_error_handler();
+        }
+        return [$content, $http_response_header ?? [], $warnings];
     }
 
-    private function resetRedirectState(): void
+    private function resetRequestState(): void
     {
         $this->lastRefusedRedirect = null;
         $this->lastRefusalByFallback = false;
         $this->lastRedirectIncomplete = false;
+        $this->lastTlsFailure = false;
+        $this->lastHttpStatus = null;
     }
 
     /** @param list<string> $responseHeaders */
@@ -356,10 +465,50 @@ class FhirHttpClient
      */
     public static function isRedirectResponse(array $responseHeaders): bool
     {
+        $status = self::responseStatus($responseHeaders);
+        return $status !== null && self::isRedirectStatus($status);
+    }
+
+    /**
+     * The status of a stream-wrapper response (from its first header line), or null if there is none.
+     *
+     * @param array<int, string> $responseHeaders
+     */
+    public static function responseStatus(array $responseHeaders): ?int
+    {
         if (!isset($responseHeaders[0]) || preg_match('#^HTTP/\S+\s+(\d{3})\b#', (string) $responseHeaders[0], $m) !== 1) {
-            return false;
+            return null;
         }
-        return self::isRedirectStatus($m[1]);
+        return (int) $m[1];
+    }
+
+    /**
+     * Whether a curl error number means the server's TLS certificate couldn't be verified:
+     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT), its old number 51, or
+     * CURLE_SSL_CACERT_BADFILE (77, no usable CA bundle).
+     */
+    public static function isCertificateError(int $errno): bool
+    {
+        return $errno === 60 || $errno === 51 || $errno === 77;
+    }
+
+    /**
+     * Whether the stream wrapper's warnings say the server's TLS certificate couldn't be verified:
+     * OpenSSL's "certificate verify failed" (untrusted, self-signed, expired), or PHP's own host name
+     * check ("Peer certificate CN=... did not match expected CN=..."). Not "Failed to enable crypto"
+     * on its own, which any failed handshake gives.
+     *
+     * @param array<int, string> $warnings
+     */
+    public static function isCertificateWarning(array $warnings): bool
+    {
+        foreach ($warnings as $warning) {
+            if (stripos($warning, 'certificate verify failed') !== false
+                || preg_match('/Peer certificate .* did not match expected/i', $warning) === 1) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

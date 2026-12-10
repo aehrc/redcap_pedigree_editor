@@ -138,6 +138,11 @@ Once installed the module has a number of system-wide options:
    unavailable or can't complete the request, since the access token would go with them. Only tick it on a server whose
    libcurl is 7.83 or later: older versions can send the access token or client secret on to the server a redirect
    names (7.58 to 7.82 only when it's the same host, by another scheme or port). See [Upgrade Issues](#upgrade-issues).
+ - *Skip TLS certificate checks for the Ontology Server and token endpoint* - Unticked (the default), the module checks
+   the TLS certificate of both servers, and a request to one whose certificate can't be verified fails (saving the
+   settings says so). Prefer a certificate from a public certificate authority, or adding your certificate authority to
+   PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible. See
+   [Upgrade Issues](#upgrade-issues).
  - *Authentication Type* - The authentication to use when communicating with the FHIR server. This can be either `none`
       or `OAuth2 Client Credentials`. The client credentials flow uses a client id and secret to obtain an access token.
    - *OAuth2 token endpoint*  - The token endpoint used to obtain the access token. This is required for `Oauth2 Client Credentials` authentication type.
@@ -1131,9 +1136,26 @@ redirects from the Ontology Server and the OAuth2 token endpoint, to any host, t
 credentials with them. Now a redirect is a failed request unless *Follow HTTP redirects from the Ontology Server and
 token endpoint* is ticked. A site whose server redirects (for example from `http://` to `https://`, or to a new path)
 will find lookups in the editor failing after the upgrade, with an error saying an administrator needs to check the
-*Ontology Server URL*. Saving the module settings names where the redirect points: enter that URL (the better fix), or
+Ontology Server settings. Saving the module settings names where the redirect points: enter that URL (the better fix), or
 tick the setting. The editor also now gets the server's response re-encoded, so markup in a display name can't run as
 script, and a response that isn't JSON is an error rather than being passed on.
+
+**TLS certificates from the Ontology Server are now checked.** Earlier versions, like REDCap itself, accepted any
+certificate from the Ontology Server and the OAuth2 token endpoint: expired, self-signed, or for another host, so
+anyone on the network path could receive the client secret and access tokens and answer lookups with codes of their
+choosing. Now the certificate and its host name must verify, unless *Skip TLS certificate checks for the Ontology
+Server and token endpoint* is ticked. A site whose server has a self-signed or internal certificate will find lookups
+in the editor failing after the upgrade, with an error saying the certificate could not be verified. Saving the module
+settings says so too. The better fixes are a certificate from a public certificate authority, or adding your
+certificate authority to PHP's CA bundle (`curl.cainfo` and `openssl.cafile` in `php.ini`); tick the setting only if
+neither is possible.
+
+**Refused requests and tokens.** Any status of 400 or above from the Ontology Server or token endpoint is now a failed
+request (before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a refused
+lookup's answer went to the editor as if it were a result). The settings check names the status. With OAuth2 client
+credentials, a lookup is no longer sent when no access token could be obtained; the editor's error says an
+administrator needs to check the settings. A token endpoint that answers a POST with a 303 now gets a GET, as HTTP
+defines.
 
 ## Terminology Changes
 
