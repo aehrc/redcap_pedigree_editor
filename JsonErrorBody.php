@@ -46,7 +46,8 @@ function json_error_body(array $body): string
  * JSON. The text is passed on as the server sent it (numbers keep their precision: 2.50 stays
  * 2.50), except that < > & and ' become \u003C-style escapes. In valid JSON those characters can
  * only be inside strings, where the escape decodes to the same character, so the editor gets the
- * same JSON, but nothing in it can run as script even if a browser renders it as HTML.
+ * same JSON, but nothing in it can run as script even if a browser renders it as HTML. Invalid
+ * UTF-8 is replaced.
  *
  * @psalm-taint-escape html
  * @psalm-taint-escape has_quotes
@@ -57,5 +58,6 @@ function fhir_response_for_browser(string $body): ?string
     if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
         return null;
     }
-    return strtr($body, ['<' => '\u003C', '>' => '\u003E', '&' => '\u0026', "'" => '\u0027']);
+    // (a stray non-UTF-8 byte, accepted above, is replaced rather than passed on)
+    return strtr(mb_convert_encoding($body, 'UTF-8', 'UTF-8'), ['<' => '\u003C', '>' => '\u003E', '&' => '\u0026', "'" => '\u0027']);
 }

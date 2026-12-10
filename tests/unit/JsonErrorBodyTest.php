@@ -80,7 +80,8 @@ class JsonErrorBodyTest extends TestCase
             $this->assertNull(\AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($notJson), $notJson);
         }
         $this->assertSame('null', \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser('null'));
-        $this->assertNotNull(\AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser("{\"display\":\"caf\xE9\"}"),
-            'a stray Latin-1 byte, as before');
+        $latin1 = \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser("{\"display\":\"caf\xE9\"}");
+        $this->assertNotNull($latin1, 'a stray Latin-1 byte, as before');
+        $this->assertTrue(mb_check_encoding((string) $latin1, 'UTF-8'), 'but replaced, not passed on');
     }
 }
