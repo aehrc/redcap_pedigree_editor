@@ -107,7 +107,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertFalse($client->get(self::SERVER . '/ValueSet/$expand?url=x'));
         $this->assertSame('http://169.254.169.254/latest/meta-data/', $client->lastRefusedRedirect());
         $this->assertTrue($client->failedOnRedirect());
-        $this->assertStringContainsString('not following a redirect from https://ts.example.test/fhir/ValueSet/$expand?url=x'
+        $this->assertStringContainsString('not following a redirect from https://ts.example.test/fhir/ValueSet/$expand'
             . ' to "http://169.254.169.254/latest/meta-data/"', $this->logged());
         $this->assertStringContainsString(FhirHttpClient::FOLLOW_SETTING_NAME, $this->logged());
     }
@@ -608,12 +608,14 @@ class FhirHttpClientTest extends TestCase
 
     public function testCertificateErrorsAndWarnings(): void
     {
-        foreach ([60, 51, 77] as $errno) {
+        foreach ([60, 51] as $errno) {
             $this->assertTrue(FhirHttpClient::isCertificateError($errno), (string) $errno);
         }
-        foreach ([0, 6, 7, 28, 35, 58] as $errno) {
+        foreach ([0, 6, 7, 28, 35, 58, 77] as $errno) {
             $this->assertFalse(FhirHttpClient::isCertificateError($errno), (string) $errno);
         }
+        $this->assertTrue(FhirHttpClient::isCaBundleError(77));
+        $this->assertFalse(FhirHttpClient::isCaBundleError(60));
         $this->assertTrue(FhirHttpClient::isCertificateWarning(["file_get_contents(): Peer certificate CN=`*.badssl.com' did not match expected CN=`wrong.host.badssl.com'"]));
         $this->assertFalse(FhirHttpClient::isCertificateWarning(['file_get_contents(): Failed to enable crypto']));
         $this->assertSame(401, FhirHttpClient::responseStatus(['HTTP/1.1 401 Unauthorized']));
@@ -630,5 +632,43 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame(' - the Ontology Server redirected the request, and the module did not follow the redirect to the end.',
             $client->failureReason('Ontology Server'));
         $this->assertTrue($client->failureNeedsAdmin());
+    }
+
+    public function testAMissingCaBundleIsNotBlamedOnTheServer(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->curl = true;
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 77;
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertSame([], $client->streamRequests, 'the fallback would use the same bundle');
+        $advice = $client->requestFailureAdvice('/metadata');
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $advice);
+        $this->assertStringNotContainsString(FhirHttpClient::SKIP_TLS_SETTING_NAME, $advice, 'turning checks off is not the fix');
+        $this->assertTrue($client->failureNeedsAdmin());
+        $this->assertStringContainsString("PHP's CA bundle", $client->failureReason('Ontology Server'));
+    }
+
+    public function testTheLogLeavesOutTheQueryAUserTyped(): void
+    {
+        $client = new FhirHttpClient(10, false);
+        FakeCurl::$response = '{}';
+        FakeCurl::$httpCode = 404;
+        $client->get(self::SERVER . '/ValueSet/$expand?url=x&filter=asthma');
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = CURLE_OPERATION_TIMEDOUT;
+        $client->get(self::SERVER . '/ValueSet/$expand?url=x&filter=asthma');
+        FakeCurl::$errno = 60;
+        $client->get(self::SERVER . '/ValueSet/$expand?url=x&filter=asthma');
+        FakeCurl::$errno = 0;
+        FakeCurl::$httpCode = 302;
+        FakeCurl::$redirectUrl = 'https://elsewhere.test/fhir';
+        $client->get(self::SERVER . '/ValueSet/$expand?url=x&filter=asthma');
+
+        $this->assertSame(4, substr_count($this->logged(), self::SERVER . '/ValueSet/$expand'));
+        $this->assertStringNotContainsString('asthma', $this->logged());
     }
 }

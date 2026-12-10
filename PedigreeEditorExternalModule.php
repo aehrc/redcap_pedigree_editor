@@ -53,18 +53,8 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
         $http = new FhirHttpClient(self::fhirTimeoutFrom($settings['system_ontology_timeout'] ?? null),
             FhirHttpClient::isTicked($settings['system_follow_redirects'] ?? null),
             FhirHttpClient::isTicked($settings['system_skip_tls_verify'] ?? null));
-        $systemOntologyServer = $settings['system_ontology_server'];
-        if ($systemOntologyServer){
-            $strlen = strlen($systemOntologyServer);
-            if ('/' === $systemOntologyServer[$strlen - 1]){
-                $systemOntologyServer = substr($systemOntologyServer, 0, $strlen - 1);
-            }
-            $metadata = $http->get($systemOntologyServer . '/metadata');
-            if ($metadata === false || $metadata === ''){
-                $errors .= "Failed to get metadata for fhir server at '" . FhirHttpClient::forDialog($systemOntologyServer) . "'/metadata"
-                    . $http->requestFailureAdvice('/metadata') . "\n";
-            }
-        }
+        $metadataHeaders = [];
+        $metadataErrors = '';
         $authType = $settings['authentication_type'];
         if ($authType === 'cc') {
             $authEndpoint = $settings['cc_token_endpoint'];
@@ -88,12 +78,30 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
                         $errors .= "Failed to get Authentication Token for fhir server at '" . FhirHttpClient::forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                     } elseif (FhirAuthToken::bearerToken($responseJson['access_token']) === null) {
                         $errors .= "The Authentication Token from '" . FhirHttpClient::forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                    } else {
+                        // (the metadata probe goes with the token, as lookups do: a server may refuse it without)
+                        $metadataHeaders[] = 'Authorization: Bearer ' . FhirAuthToken::bearerToken($responseJson['access_token']);
                     }
                 }
             } catch (\Exception $e) {
                 $errors .= "Failed to get Authentication Token for fhir server at '" . FhirHttpClient::forDialog($authEndpoint) . "' got exception: " . FhirHttpClient::forDialog($e->getMessage()) . "\n";
             }
         }
+
+        // (after the token, which goes with it)
+        $systemOntologyServer = $settings['system_ontology_server'];
+        if ($systemOntologyServer){
+            $strlen = strlen($systemOntologyServer);
+            if ('/' === $systemOntologyServer[$strlen - 1]){
+                $systemOntologyServer = substr($systemOntologyServer, 0, $strlen - 1);
+            }
+            $metadata = $http->get($systemOntologyServer . '/metadata', $metadataHeaders);
+            if ($metadata === false || $metadata === ''){
+                $metadataErrors .= "Failed to get metadata for fhir server at '" . FhirHttpClient::forDialog($systemOntologyServer) . "'/metadata"
+                    . $http->requestFailureAdvice('/metadata') . "\n";
+            }
+        }
+        $errors = $metadataErrors . $errors;
 
         $keyNameLookup = [
             'disorder_system' => 'Disorder System',

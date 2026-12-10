@@ -51,6 +51,9 @@ class FhirHttpClient
     /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
     private bool $lastTlsFailure = false;
 
+    /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
+    private bool $lastCaBundleFailure = false;
+
     /** The latest request's status, if the server refused it (400 or above), else null. */
     private ?int $lastHttpStatus = null;
 
@@ -163,6 +166,9 @@ class FhirHttpClient
      */
     public function failureReason(string $server): string
     {
+        if ($this->lastCaBundleFailure) {
+            return " - PHP's CA bundle on the REDCap server could not be loaded, so the $server's certificate could not be checked.";
+        }
         if ($this->lastTlsFailure) {
             return " - the TLS certificate of the $server could not be verified.";
         }
@@ -184,7 +190,7 @@ class FhirHttpClient
      */
     public function failureNeedsAdmin(): bool
     {
-        return $this->lastTlsFailure || $this->failedOnRedirect()
+        return $this->lastTlsFailure || $this->lastCaBundleFailure || $this->failedOnRedirect()
             || in_array($this->lastHttpStatus, [401, 403, 407], true);
     }
 
@@ -196,6 +202,10 @@ class FhirHttpClient
      */
     public function requestFailureAdvice(string $probeSuffix = ''): string
     {
+        if ($this->lastCaBundleFailure) {
+            return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
+                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
+        }
         if ($this->lastTlsFailure) {
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . ' certificate authority, expired, or for another host name). Give the server a certificate from a public'
@@ -300,13 +310,13 @@ class FhirHttpClient
             // (still a redirect after following: more than 10, to a scheme other than http/https, or
             // somewhere curl couldn't reach)
             $this->lastRedirectIncomplete = true;
-            error_log('PedigreeEditorExternalModule: could not follow the redirects from ' . self::urlForLogging($fullUrl)
+            error_log('PedigreeEditorExternalModule: could not follow the redirects from ' . self::requestForLogging($fullUrl)
                 . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
         if ($status >= 400) {
             $this->lastHttpStatus = $status;
-            error_log('PedigreeEditorExternalModule: ' . self::urlForLogging($fullUrl) . ' answered HTTP ' . $status);
+            error_log('PedigreeEditorExternalModule: ' . self::requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             return false;
         }
         if ($status !== 0) {
@@ -314,20 +324,27 @@ class FhirHttpClient
         }
         if ($error === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
-            error_log('PedigreeEditorExternalModule: no answer from ' . self::urlForLogging($fullUrl) . ' within ' . $this->timeout . ' seconds');
+            error_log('PedigreeEditorExternalModule: no answer from ' . self::requestForLogging($fullUrl) . ' within ' . $this->timeout . ' seconds');
+            return false;
+        }
+        if (self::isCaBundleError($error)) {
+            // (this server's own setup, not the remote certificate: the fallback would use the same bundle)
+            $this->lastCaBundleFailure = true;
+            error_log('PedigreeEditorExternalModule: PHP\'s CA bundle could not be loaded for ' . self::requestForLogging($fullUrl)
+                . ' - check curl.cainfo / openssl.cafile in php.ini');
             return false;
         }
         if (self::isCertificateError($error)) {
             // (the fallback checks the certificate too, so it would only fail again)
             $this->lastTlsFailure = true;
-            error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+            error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
                 . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             return false;
         }
         if ($this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0) {
             // (redirected, then the next server didn't answer: the fallback would only refuse the first redirect)
             $this->lastRedirectIncomplete = true;
-            error_log('PedigreeEditorExternalModule: could not follow the redirects from ' . self::urlForLogging($fullUrl)
+            error_log('PedigreeEditorExternalModule: could not follow the redirects from ' . self::requestForLogging($fullUrl)
                 . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
             return false;
         }
@@ -369,10 +386,10 @@ class FhirHttpClient
             $status = self::responseStatus($responseHeaders);
             if ($status !== null && $status >= 400) {
                 $this->lastHttpStatus = $status;
-                error_log('PedigreeEditorExternalModule: ' . self::urlForLogging($fullUrl) . ' answered HTTP ' . $status);
+                error_log('PedigreeEditorExternalModule: ' . self::requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             } elseif (self::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
-                error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+                error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
                     . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             }
         }
@@ -409,6 +426,7 @@ class FhirHttpClient
         $this->lastRefusalByFallback = false;
         $this->lastRedirectIncomplete = false;
         $this->lastTlsFailure = false;
+        $this->lastCaBundleFailure = false;
         $this->lastHttpStatus = null;
     }
 
@@ -430,7 +448,7 @@ class FhirHttpClient
         $this->lastRefusalByFallback = $byFallback;
         $resolved = (is_string($target) && $target !== '') ? self::resolveLocation($target, $fromUrl) : null;
         $this->lastRefusedRedirect = ($resolved !== null && $resolved !== '') ? self::urlForLogging($resolved) : '';
-        error_log('PedigreeEditorExternalModule: not following a redirect from ' . self::urlForLogging($fromUrl)
+        error_log('PedigreeEditorExternalModule: not following a redirect from ' . self::requestForLogging($fromUrl)
             . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
     }
@@ -484,12 +502,21 @@ class FhirHttpClient
 
     /**
      * Whether a curl error number means the server's TLS certificate couldn't be verified:
-     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT), its old number 51, or
-     * CURLE_SSL_CACERT_BADFILE (77, no usable CA bundle).
+     * CURLE_PEER_FAILED_VERIFICATION (60, which absorbed CURLE_SSL_CACERT) or its old number 51.
      */
     public static function isCertificateError(int $errno): bool
     {
-        return $errno === 60 || $errno === 51 || $errno === 77;
+        return $errno === 60 || $errno === 51;
+    }
+
+    /**
+     * Whether a curl error number means PHP's own CA bundle couldn't be loaded (CURLE_SSL_CACERT_BADFILE,
+     * 77: curl.cainfo names a file that isn't there or isn't a bundle) - this server's setup, not the
+     * remote certificate.
+     */
+    public static function isCaBundleError(int $errno): bool
+    {
+        return $errno === 77;
     }
 
     /**
@@ -565,6 +592,12 @@ class FhirHttpClient
     public static function withoutQuery(string $url): string
     {
         return preg_replace('/[?#].*$/s', '', $url) ?? $url;
+    }
+
+    /** A request URL for the log: no credentials, and no query, which can hold the search a user typed. */
+    public static function requestForLogging(string $url): string
+    {
+        return self::withoutQuery(self::urlForLogging($url));
     }
 
     /**

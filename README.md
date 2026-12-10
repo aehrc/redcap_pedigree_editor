@@ -1154,7 +1154,8 @@ neither is possible.
 request (before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a refused
 lookup's answer went to the editor as if it were a result). The settings check names the status. With OAuth2 client
 credentials, a lookup is no longer sent when no access token could be obtained; the editor's error says an
-administrator needs to check the settings. A token endpoint that answers a POST with a 303 now gets a GET, as HTTP
+administrator needs to check the settings. The settings check now gets the token first and sends it with its
+`/metadata` request, as lookups do, so a server that protects `/metadata` passes. A token endpoint that answers a POST with a 303 now gets a GET, as HTTP
 defines.
 
 ## Terminology Changes
