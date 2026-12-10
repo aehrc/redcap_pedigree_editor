@@ -23,6 +23,12 @@ namespace AEHRC\PedigreeEditorExternalModule {
 
         public static string $redirectUrl = '';
 
+        /** curl_getinfo()'s redirect_count: how many redirects curl followed. */
+        public static int $redirectCount = 0;
+
+        /** curl_errno(): e.g. CURLE_OPERATION_TIMEDOUT with an http_code of 0. */
+        public static int $errno = 0;
+
         public static bool $sameHost = false;
 
         public static function reset(): void
@@ -31,6 +37,8 @@ namespace AEHRC\PedigreeEditorExternalModule {
             self::$response = '{"resourceType":"CapabilityStatement"}';
             self::$httpCode = 200;
             self::$redirectUrl = '';
+            self::$redirectCount = 0;
+            self::$errno = 0;
             self::$sameHost = false;
         }
 
@@ -77,12 +85,13 @@ namespace AEHRC\PedigreeEditorExternalModule {
      */
     function curl_getinfo(FakeCurlHandle $handle): array
     {
-        return ['http_code' => FakeCurl::$httpCode, 'redirect_url' => FakeCurl::$redirectUrl];
+        return ['http_code' => FakeCurl::$httpCode, 'redirect_url' => FakeCurl::$redirectUrl, 'redirect_count' => FakeCurl::$redirectCount];
     }
 
     /** @psalm-suppress UnusedParam */
-    function curl_close(FakeCurlHandle $handle): void
+    function curl_errno(FakeCurlHandle $handle): int
     {
+        return FakeCurl::$errno;
     }
 
     /** @psalm-suppress UnusedParam */

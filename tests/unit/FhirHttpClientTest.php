@@ -195,6 +195,7 @@ class FhirHttpClientTest extends TestCase
         $options = FakeCurl::last();
         $this->assertTrue($options[CURLOPT_FOLLOWLOCATION]);
         $this->assertSame(10, $options[CURLOPT_MAXREDIRS]);
+        $this->assertArrayNotHasKey(CURLOPT_AUTOREFERER, $options, 'a redirect target is not told the URL, and search, it came from');
         if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
             $this->assertSame('http,https', $options[CURLOPT_REDIR_PROTOCOLS_STR]);
         } else {
@@ -269,6 +270,35 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame('tcp://proxy.example.test:3128', $options['proxy']);
     }
 
+    public function testARequestThatRunsOutOfTimeIsNotSentAgainOnTheFallback(): void
+    {
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = CURLE_OPERATION_TIMEDOUT;
+        $client = new FallbackFhirHttpClient(7, false);
+        $client->curl = true;
+
+        $this->assertFalse($client->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded'));
+        $this->assertSame([], $client->streamRequests);
+        $this->assertFalse($client->failedOnRedirect());
+        $this->assertStringContainsString('no answer from https://auth.example.test/token within 7 seconds', $this->logged());
+    }
+
+    public function testARedirectChainThatStopsPartWayIsUnfinishedNotAFallbackRefusal(): void
+    {
+        // (ticked; curl followed a redirect to a server that didn't answer)
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 7;
+        FakeCurl::$redirectCount = 1;
+        $client = new FallbackFhirHttpClient(10, true);
+        $client->curl = true;
+        $client->streamResponse = ['', ['HTTP/1.1 302 Found', 'Location: https://down.test/fhir/metadata']];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertSame([], $client->streamRequests);
+        $this->assertNull($client->lastRefusedRedirect());
+        $this->assertStringContainsString('could not be followed to the end', $client->refusedRedirectAdvice('/metadata'));
+    }
+
     public function testTheFallbackRefusesARedirectEvenWhenTheSettingIsTicked(): void
     {
         $client = new FallbackFhirHttpClient(10, true);
@@ -338,8 +368,20 @@ class FhirHttpClientTest extends TestCase
         $client->get(self::SERVER . '/metadata');
 
         $advice = $client->refusedRedirectAdvice('/metadata');
-        $this->assertStringNotContainsString('<script>', $advice);
-        $this->assertStringContainsString('&quot;&gt;&lt;script&gt;', $advice);
+        $this->assertStringNotContainsString('<', $advice);
+        $this->assertStringContainsString('"&gt;&lt;script&gt;', $advice);
+    }
+
+    public function testTheAdviceShowsAUrlsAmpersandsAndApostrophesAsTheyAre(): void
+    {
+        // (REDCap shows the error in a plain-text alert: &amp; would show as it's written)
+        FakeCurl::$httpCode = 302;
+        FakeCurl::$redirectUrl = "https://elsewhere.test/o'brien/fhir/metadata";
+        $client = new FhirHttpClient(10, false);
+        $client->get(self::SERVER . '/metadata');
+
+        $this->assertStringContainsString("to 'https://elsewhere.test/o'brien/fhir',", $client->refusedRedirectAdvice('/metadata'));
+        $this->assertSame('a=1&b=2 &lt;b&gt;', FhirHttpClient::forDialog('a=1&b=2 <b>'));
     }
 
     // --- helpers ---

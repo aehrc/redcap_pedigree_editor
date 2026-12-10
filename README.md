@@ -135,8 +135,9 @@ Once installed the module has a number of system-wide options:
    server is a failed request: the module only talks to the URLs entered here, and saving the settings names where a
    redirect pointed, so that URL can be entered instead (the better fix). Ticked, redirects are followed as REDCap
    itself follows them (up to 10, http and https only). They are never followed when PHP's curl extension is
-   unavailable or can't complete the request, since the access token would go with them. See
-   [Upgrade Issues](#upgrade-issues).
+   unavailable or can't complete the request, since the access token would go with them. Only tick it on a server whose
+   libcurl is 7.83 or later: older versions can send the access token or client secret on to the server a redirect
+   names (7.58 to 7.82 only when it's the same host, by another scheme or port). See [Upgrade Issues](#upgrade-issues).
  - *Authentication Type* - The authentication to use when communicating with the FHIR server. This can be either `none`
       or `OAuth2 Client Credentials`. The client credentials flow uses a client id and secret to obtain an access token.
    - *OAuth2 token endpoint*  - The token endpoint used to obtain the access token. This is required for `Oauth2 Client Credentials` authentication type.

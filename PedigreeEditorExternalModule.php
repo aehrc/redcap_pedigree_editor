@@ -41,6 +41,12 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
     /** The latest request's client (see fhirHttpClient()). */
     private ?FhirHttpClient $fhirHttp = null;
 
+    /** Whether the latest token request failed on a redirect (see getClientCredentialsToken()). */
+    private bool $tokenFailedOnRedirect = false;
+
+    private const REDIRECT_NEEDS_ADMIN = ' An administrator needs to check the Ontology Server URL and OAuth2 token endpoint in the'
+        . ' Pedigree Editor module settings.';
+
     public function validateSettings($settings){
         $errors='';
         // (the timeout and the redirect setting as submitted, not as stored)
@@ -647,6 +653,15 @@ EOD;
     {
         $headers = [];
         $authToken = $this->getAuthToken();
+        if ($authToken === false && $this->tokenFailedOnRedirect) {
+            // (no token, and none to come until an admin acts: the lookup isn't sent without one)
+            header('Content-type: application/json');
+            http_response_code(400);
+            echo json_error_body(['error' => 'Internal Error', 'error_description' => 'Failed to get an access token for the FHIR server'
+                . ' - the token endpoint redirected the request, and the module did not follow the redirect to the end.'
+                . self::REDIRECT_NEEDS_ADMIN]);
+            return;
+        }
         if ($authToken !== false) {
             // (the token just checked - a second fetch could fail and leave an empty Bearer)
             $headers[] = 'Authorization: Bearer ' . $authToken;
@@ -658,7 +673,7 @@ EOD;
             if ($this->fhirHttp !== null && $this->fhirHttp->failedOnRedirect()) {
                 // (a redirect won't go away on a retry: say who can fix it)
                 $description .= ' - the Ontology Server redirected the request, and the module did not follow the redirect to the end.'
-                    . ' An administrator needs to check the Ontology Server URL in the Pedigree Editor module settings.';
+                    . self::REDIRECT_NEEDS_ADMIN;
             }
             $error = ['error' => 'Internal Error', 'error_description' => $description];
             header('Content-type: application/json');
@@ -1351,6 +1366,7 @@ EOD;
 
     private function getAuthToken()
     {
+        $this->tokenFailedOnRedirect = false;
         $authType = $this->getSystemSetting('authentication_type');
         if ($authType === 'cc') {
             $authEndpoint = $this->getSystemSetting('cc_token_endpoint');
@@ -1387,6 +1403,7 @@ EOD;
         $clear = true;
         try {
             $response = $this->httpPost($tokenEndpoint, $params, 'application/x-www-form-urlencoded', $headers);
+            $this->tokenFailedOnRedirect = $response === false && $this->fhirHttp !== null && $this->fhirHttp->failedOnRedirect();
             // a false or unparseable response decodes to null, and array_key_exists(null)
             // is a fatal TypeError on PHP 8
             $responseJson = is_string($response) ? json_decode($response, true) : null;

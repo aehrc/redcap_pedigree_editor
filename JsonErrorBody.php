@@ -42,22 +42,20 @@ function json_error_body(array $body): string
 }
 
 /**
- * A response body from the FHIR server, made safe to send on to the browser: decoded and encoded
- * again by json_for_response, so it's the same JSON once decoded but <, > and & can't run as
- * script even if a browser renders it as HTML. Null if it isn't JSON, or can't be encoded again.
- * Objects stay objects ({} isn't turned into []).
+ * A response body from the FHIR server, made safe to send on to the browser, or null if it isn't
+ * JSON. The text is passed on as the server sent it (numbers keep their precision: 2.50 stays
+ * 2.50), except that < > & and ' become \u003C-style escapes. In valid JSON those characters can
+ * only be inside strings, where the escape decodes to the same character, so the editor gets the
+ * same JSON, but nothing in it can run as script even if a browser renders it as HTML.
  *
+ * @psalm-taint-escape html
  * @psalm-taint-escape has_quotes
  */
 function fhir_response_for_browser(string $body): ?string
 {
-    $decoded = json_decode($body);
+    $decoded = json_decode($body, false, 512, JSON_INVALID_UTF8_SUBSTITUTE);
     if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
         return null;
     }
-    try {
-        return json_for_response($decoded);
-    } catch (\JsonException $e) {
-        return null;
-    }
+    return strtr($body, ['<' => '\u003C', '>' => '\u003E', '&' => '\u0026', "'" => '\u0027']);
 }

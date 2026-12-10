@@ -55,16 +55,23 @@ class JsonErrorBodyTest extends TestCase
 
     public function testAFhirResponseIsTheSameJsonWithMarkupEscaped(): void
     {
-        $from = '{"resourceType":"ValueSet","expansion":{"contains":[{"display":"<img src=x onerror=alert(1)> & \'q\'"}]},"meta":{},"tags":[]}';
+        $from = '{"resourceType":"ValueSet","expansion":{"contains":[{"display":"<img src=x onerror=alert(1)> & \'q\' \\\\<"}]},"meta":{},"tags":[]}';
 
         $body = \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($from);
 
         $this->assertNotNull($body);
         $this->assertStringNotContainsString('<', $body);
+        $this->assertStringNotContainsString('>', $body);
         $this->assertStringNotContainsString('&', $body);
+        $this->assertStringNotContainsString("'", $body);
         $this->assertEquals(json_decode($from), json_decode($body), 'the same JSON once decoded');
-        $this->assertStringContainsString('"meta":{}', $body, 'an empty object stays an object');
-        $this->assertStringContainsString('"tags":[]', $body);
+    }
+
+    public function testAFhirResponseKeepsItsNumbersAsTheServerWroteThem(): void
+    {
+        $from = '{"valueDecimal":2.50,"one":1.0,"big":12345678901234567890}';
+
+        $this->assertSame($from, \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($from));
     }
 
     public function testAFhirResponseThatIsNotJsonIsNotPassedOn(): void
@@ -73,5 +80,7 @@ class JsonErrorBodyTest extends TestCase
             $this->assertNull(\AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($notJson), $notJson);
         }
         $this->assertSame('null', \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser('null'));
+        $this->assertNotNull(\AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser("{\"display\":\"caf\xE9\"}"),
+            'a stray Latin-1 byte, as before');
     }
 }

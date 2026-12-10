@@ -7,11 +7,13 @@ namespace AEHRC\PedigreeEditorExternalModule;
  *
  * Its curl path copies REDCap core's http_get()/http_post() (Config/init_functions.php) option
  * for option, with these differences:
- * - CURLOPT_TIMEOUT bounds the whole request, not just the connection.
+ * - CURLOPT_TIMEOUT bounds the whole request, not just the connection, and a request that runs
+ *   out of time isn't sent again on the fallback.
  * - Redirects, which core always follows, are followed only when the admin ticks "Follow HTTP
  *   redirects from the Ontology Server and token endpoint". Otherwise a redirect is a failed
  *   request, so the module only ever talks to the URLs it was configured with.
- * - When curl is missing or can't complete the request (http_code 0), the fallback is this
+ * - No CURLOPT_AUTOREFERER: a followed redirect isn't told the URL (and search) it came from.
+ * - When curl is missing or can't connect (http_code 0, not a timeout), the fallback is this
  *   class's own file_get_contents, which never follows a redirect (core's follows, and the stream
  *   wrapper would send the Authorization header to wherever one points).
  * - A POST's headers are built once (core's second CURLOPT_HTTPHEADER call drops its Content-Type).
@@ -173,7 +175,6 @@ class FhirHttpClient
         $curl = curl_init();
         curl_setopt($curl, CURLOPT_FOLLOWLOCATION, $this->followRedirects);
         if ($this->followRedirects) {
-            curl_setopt($curl, CURLOPT_AUTOREFERER, true);
             curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
             // (http and https only - not ftp and the like, which libcurl would otherwise follow too)
             if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
@@ -215,7 +216,7 @@ class FhirHttpClient
         }
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
-        curl_close($curl);
+        $error = curl_errno($curl);
 
         $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
         if (self::isRedirectStatus($status)) {
@@ -236,6 +237,18 @@ class FhirHttpClient
         }
         if ($status !== 0) {
             return is_string($response) ? $response : false;
+        }
+        if ($error === CURLE_OPERATION_TIMEDOUT) {
+            // (the timeout is the whole request's: not spent again on the fallback)
+            error_log('PedigreeEditorExternalModule: no answer from ' . self::urlForLogging($fullUrl) . ' within ' . $this->timeout . ' seconds');
+            return false;
+        }
+        if ($this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0) {
+            // (redirected, then the next server didn't answer: the fallback would only refuse the first redirect)
+            $this->lastRedirectIncomplete = true;
+            error_log('PedigreeEditorExternalModule: could not follow the redirects from ' . self::urlForLogging($fullUrl)
+                . ' to the end (more than 10, to a URL that is not http or https, or to a server that did not answer)');
+            return false;
         }
         return null;
     }
@@ -440,12 +453,14 @@ class FhirHttpClient
     }
 
     /**
-     * Text from a setting or a remote server, escaped for the settings dialog, which shows errors as HTML.
+     * Text from a setting or a remote server, for a settings-check error. REDCap shows the error in
+     * a plain-text alert, but sends it as text/html, so < and > are escaped (no markup can form
+     * without them) and nothing else: a URL's & and ' still read as they are.
      *
      * @param mixed $text
      */
     public static function forDialog($text): string
     {
-        return htmlspecialchars((string) $text, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        return str_replace(['<', '>'], ['&lt;', '&gt;'], (string) $text);
     }
 }
