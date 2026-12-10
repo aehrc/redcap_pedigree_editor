@@ -14,6 +14,7 @@ use ExternalModules\AbstractExternalModule;
 require_once __DIR__ . '/JsonErrorBody.php';
 require_once __DIR__ . '/classes/FhirUrls.php';
 require_once __DIR__ . '/classes/FhirAuthToken.php';
+require_once __DIR__ . '/classes/FhirHttpClient.php';
 require_once __DIR__ . '/classes/PedigreeFieldTag.php';
 require_once __DIR__ . '/classes/BranchingLogicTranslator.php';
 require_once __DIR__ . '/classes/OntologyValueSetResolver.php';
@@ -37,17 +38,24 @@ require_once __DIR__ . '/classes/RelationshipSettings.php';
  */
 class PedigreeEditorExternalModule extends AbstractExternalModule {
 
+    /** The latest request's client (see fhirHttpClient()). */
+    private ?FhirHttpClient $fhirHttp = null;
+
     public function validateSettings($settings){
         $errors='';
+        // (the timeout and the redirect setting as submitted, not as stored)
+        $http = new FhirHttpClient(self::fhirTimeoutFrom($settings['system_ontology_timeout'] ?? null),
+            FhirHttpClient::isTicked($settings['system_follow_redirects'] ?? null));
         $systemOntologyServer = $settings['system_ontology_server'];
         if ($systemOntologyServer){
             $strlen = strlen($systemOntologyServer);
             if ('/' === $systemOntologyServer[$strlen - 1]){
                 $systemOntologyServer = substr($systemOntologyServer, 0, $strlen - 1);
             }
-            $metadata = http_get($systemOntologyServer . '/metadata', $this->getFhirTimeout());
-            if ($metadata == false){
-                $errors .= "Failed to get metadata for fhir server at '" . $systemOntologyServer . "'/metadata\n";
+            $metadata = $http->get($systemOntologyServer . '/metadata');
+            if ($metadata === false || $metadata === ''){
+                $errors .= "Failed to get metadata for fhir server at '" . FhirHttpClient::forDialog($systemOntologyServer) . "'/metadata"
+                    . $http->refusedRedirectAdvice('/metadata') . "\n";
             }
         }
         $authType = $settings['authentication_type'];
@@ -60,28 +68,24 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
             $headers = ['Authorization: Basic ' . base64_encode($clientId . ':' . $clientSecret)];
 
             try {
-                $response = $this->httpPost($authEndpoint, $params, 'application/x-www-form-urlencoded', $headers);
+                $response = $http->post((string) $authEndpoint, $params, 'application/x-www-form-urlencoded', $headers);
 
                 if ($response === false) {
-                    // httpPost() doesn't expose response headers back to its caller
-                    // (the $http_response_header magic variable is only ever set in
-                    // the scope of the file_get_contents() call inside httpPost()
-                    // itself, and isn't even populated on the curl-backed path used
-                    // whenever curl is installed), so there is nothing more specific
-                    // to report here.
-                    $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "'\n";
+                    // (the client doesn't pass on the response's status or headers, beyond a redirect)
+                    $errors .= "Failed to get Authentication Token for fhir server at '" . FhirHttpClient::forDialog($authEndpoint) . "'"
+                        . $http->refusedRedirectAdvice() . "\n";
                 } else {
                     // a false or unparseable response decodes to null, and
                     // array_key_exists(null) is a fatal TypeError on PHP 8
                     $responseJson = is_string($response) ? json_decode($response, true) : null;
                     if (!is_array($responseJson) || !array_key_exists('access_token', $responseJson)) {
-                        $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
+                        $errors .= "Failed to get Authentication Token for fhir server at '" . FhirHttpClient::forDialog($authEndpoint) . "' - no access_token in the response: " . substr((string) json_encode($response, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT), 0, 500) . "\n";
                     } elseif (FhirAuthToken::bearerToken($responseJson['access_token']) === null) {
-                        $errors .= "The Authentication Token from '" . $authEndpoint . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
+                        $errors .= "The Authentication Token from '" . FhirHttpClient::forDialog($authEndpoint) . "' can't be sent in a header (it must be printable ASCII text with no spaces)\n";
                     }
                 }
             } catch (\Exception $e) {
-                $errors .= "Failed to get Authentication Token for fhir server at '" . $authEndpoint . "' got exception $e\n";
+                $errors .= "Failed to get Authentication Token for fhir server at '" . FhirHttpClient::forDialog($authEndpoint) . "' got exception: " . FhirHttpClient::forDialog($e->getMessage()) . "\n";
             }
         }
 
@@ -650,21 +654,46 @@ EOD;
         $result = $this->httpGet($fullUrl, $headers);
 
         if ($result === false) {
-            $error = ['error' => 'Internal Error', 'error_description' => 'Failed to retrieve data from FHIR server - '.$fullUrl];
+            $description = 'Failed to retrieve data from FHIR server - ' . FhirHttpClient::urlForLogging($fullUrl);
+            if ($this->fhirHttp !== null && $this->fhirHttp->failedOnRedirect()) {
+                // (a redirect won't go away on a retry: say who can fix it)
+                $description .= ' - the Ontology Server redirected the request, and the module did not follow the redirect to the end.'
+                    . ' An administrator needs to check the Ontology Server URL in the Pedigree Editor module settings.';
+            }
+            $error = ['error' => 'Internal Error', 'error_description' => $description];
             header('Content-type: application/json');
             http_response_code(400);
             echo json_error_body($error);
-        } else {
-            header('Content-type: application/json');
-            echo $result;
+            return;
         }
+        // (the body goes to the browser: re-encoded so nothing in it can run as script, and not
+        // passed on at all if it isn't JSON)
+        $body = fhir_response_for_browser($result);
+        if ($body === null) {
+            error_log('PedigreeEditorExternalModule: the Ontology Server sent a response that is not JSON, from ' . FhirHttpClient::urlForLogging($fullUrl));
+            header('Content-type: application/json');
+            http_response_code(400);
+            echo json_error_body(['error' => 'Internal Error', 'error_description' => 'The FHIR server\'s response was not JSON - ' . FhirHttpClient::urlForLogging($fullUrl)]);
+            return;
+        }
+        header('Content-type: application/json');
+        echo $body;
     }
 
-    // Bounds every outbound call to the ontology/FHIR server, rather than
-    // relying on http_get()/http_post()'s unbounded default ($timeout=null).
+    // Bounds every outbound call to the ontology/FHIR server: the connection and the whole request
+    // (see FhirHttpClient).
     private function getFhirTimeout()
     {
-        $timeout = $this->getSystemSetting('system_ontology_timeout');
+        return self::fhirTimeoutFrom($this->getSystemSetting('system_ontology_timeout'));
+    }
+
+    /**
+     * The timeout setting's value in seconds: 10 unless it's a positive number.
+     *
+     * @param mixed $timeout
+     */
+    private static function fhirTimeoutFrom($timeout): int
+    {
         return (is_numeric($timeout) && $timeout > 0) ? (int)$timeout : 10;
     }
 
@@ -1290,149 +1319,34 @@ EOD;
         }
     }
 
-    private function httpGet($fullUrl, $headers)
+    /**
+     * The client for the Ontology Server and token endpoint, from the stored settings. The latest
+     * one is kept so a caller can tell whether its request failed on a redirect.
+     */
+    private function fhirHttpClient(): FhirHttpClient
     {
-        // if curl isn't install the default version of http_get in init_functions doesn't include the headers.
-        if (function_exists('curl_init') || empty($headers)) {
-            return http_get($fullUrl, $this->getFhirTimeout(), '', $headers, null);
-        }
-        if (ini_get('allow_url_fopen')) {
-            // Set http array for file_get_contents
-            $headerText = '';
-            foreach ($headers as $hvalue) {
-                $headerText .= $hvalue . "\r\n";
-            }
-            // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-            // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
-            $http_array = array('method' => 'GET', 'header' => $headerText, 'timeout' => $this->getFhirTimeout(), 'follow_location' => 0);
-            // If using a proxy
-            if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
-                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), PROXY_HOSTNAME);
-                $http_array['request_fulluri'] = true;
-                if (PROXY_USERNAME_PASSWORD != '') {
-                    $proxy_auth = "Proxy-Authorization: Basic " . base64_encode(PROXY_USERNAME_PASSWORD);
-                    if (isset($http_array['header'])) {
-                        $http_array['header'] .= $proxy_auth . "\r\n";
-                    } else {
-                        $http_array['header'] = $proxy_auth . "\r\n";
-                    }
-                }
-            }
-            // Use file_get_contents
-            $content = @file_get_contents($fullUrl, false, stream_context_create(array('http' => $http_array)));
-            // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
-            // rather than an empty answer)
-            if ($content !== false && FhirAuthToken::isRedirectResponse($http_response_header ?? [])) {
-                error_log('PedigreeEditorExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
-                $content = false;
-            }
-        } else {
-            $content = false;
-        }
-        // Return the response
-        return $content;
+        $this->fhirHttp = new FhirHttpClient($this->getFhirTimeout(),
+            FhirHttpClient::isTicked($this->getSystemSetting('system_follow_redirects')));
+        return $this->fhirHttp;
     }
-
-    private function httpPost($fullUrl, $postData, $contentType, $headers)
-    {
-        // if curl isn't install the default version of http_post in init_functions doesn't include the headers.
-        if (function_exists('curl_init') || empty($headers)) {
-            return http_post($fullUrl, $postData, $this->getFhirTimeout(), $contentType, '', $headers);
-        }
-        // If params are given as an array, then convert to query string format, else leave as is
-        if ($contentType == 'application/json') {
-            // Send as JSON data
-            $param_string = (is_array($postData)) ? json_encode($postData) : $postData;
-        } elseif ($contentType == 'application/x-www-form-urlencoded') {
-            // Send as Form encoded data
-            $param_string = (is_array($postData)) ? http_build_query($postData, '', '&') : $postData;
-        } else {
-            // Send params as is (e.g., Soap XML string)
-            $param_string = $postData;
-        }
-        if (ini_get('allow_url_fopen')) {
-            // Set http array for file_get_contents
-            // Set http array for file_get_contents
-            $headerText = '';
-            foreach ($headers as $hvalue) {
-                $headerText .= $hvalue . "\r\n";
-            }
-
-            $http_array = array('method' => 'POST',
-                'header' => "Content-type: $contentType" . "\r\n" . $headerText . "Content-Length: " . strlen($param_string) . "\r\n",
-                'content' => $param_string,
-                'timeout' => $this->getFhirTimeout(),
-                // (no redirects: the stream wrapper would send the Authorization header on to wherever one
-                // points - curl, the usual path, follows them but (libcurl 7.58+) doesn't send it to another host)
-                'follow_location' => 0
-            );
-            // If using a proxy
-            if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
-                $http_array['proxy'] = str_replace(array('http://', 'https://'), array('tcp://', 'tcp://'), PROXY_HOSTNAME);
-                $http_array['request_fulluri'] = true;
-                if (PROXY_USERNAME_PASSWORD != '') {
-                    $http_array['header'] .= "Proxy-Authorization: Basic " . base64_encode(PROXY_USERNAME_PASSWORD) . "\r\n";
-                }
-            }
-
-            // Use file_get_contents
-            $content = @file_get_contents($fullUrl, false, stream_context_create(array('http' => $http_array)));
-            // (a redirect isn't followed - see above - so it's a failure, as curl's own 404/5xx are,
-            // rather than an empty answer)
-            if ($content !== false && FhirAuthToken::isRedirectResponse($http_response_header ?? [])) {
-                error_log('PedigreeEditorExternalModule: not following a redirect from ' . $this->urlForLogging($fullUrl) . ' - configure the URL it points to');
-                $content = false;
-            }
-
-            // Return the content
-            if ($content !== false) {
-                return $content;
-            } // If no content, check the headers to see if it's hiding there (why? not sure, but it happens)
-            else {
-                if (empty($http_response_header)) {
-                    // (the connection failed: no response at all)
-                    return false;
-                }
-                $content = implode("", $http_response_header);
-                //  If header is a true header, then return false, else return the content found in the header
-                return (substr($content, 0, 5) == 'HTTP/') ? false : $content;
-            }
-        }
-        return false;
-    }
-
 
     /**
-     * Returns $url with any embedded userinfo (user:pass@) stripped, for safe
-     * inclusion in log messages. Falls back to the original value if it cannot
-     * be parsed as a URL.
+     * @param list<string> $headers
+     * @return string|false
      */
-    private function urlForLogging($url)
+    private function httpGet($fullUrl, $headers)
     {
-        if (!is_string($url) || '' === $url) {
-            return (string)$url;
-        }
-        $parts = parse_url($url);
-        if (!is_array($parts) || (!isset($parts['user']) && !isset($parts['pass']))) {
-            return $url;
-        }
-        $result = '';
-        if (isset($parts['scheme'])) {
-            $result .= $parts['scheme'] . '://';
-        }
-        if (isset($parts['host'])) {
-            $result .= $parts['host'];
-        }
-        if (isset($parts['port'])) {
-            $result .= ':' . $parts['port'];
-        }
-        if (isset($parts['path'])) {
-            $result .= $parts['path'];
-        }
-        if (isset($parts['query'])) {
-            $result .= '?' . $parts['query'];
-        }
-        return $result;
+        return $this->fhirHttpClient()->get((string) $fullUrl, $headers);
+    }
+
+    /**
+     * @param array<string, mixed>|string $postData
+     * @param list<string> $headers
+     * @return string|false
+     */
+    private function httpPost($fullUrl, $postData, $contentType, $headers)
+    {
+        return $this->fhirHttpClient()->post((string) $fullUrl, $postData, (string) $contentType, $headers);
     }
 
     private function getAuthToken()
@@ -1477,12 +1391,12 @@ EOD;
             // is a fatal TypeError on PHP 8
             $responseJson = is_string($response) ? json_decode($response, true) : null;
             if (!is_array($responseJson)) {
-                error_log("Failed to negotiate auth token : no parseable response from " . $this->urlForLogging($tokenEndpoint));
+                error_log("Failed to negotiate auth token : no parseable response from " . FhirHttpClient::urlForLogging($tokenEndpoint));
             } elseif (array_key_exists('access_token', $responseJson)) {
                 // (it goes into an Authorization header: never one that could inject headers)
                 $token = FhirAuthToken::bearerToken($responseJson['access_token']);
                 if ($token === null) {
-                    error_log("Failed to negotiate auth token : the access_token from " . $this->urlForLogging($tokenEndpoint) . " can't be sent in a header");
+                    error_log("Failed to negotiate auth token : the access_token from " . FhirHttpClient::urlForLogging($tokenEndpoint) . " can't be sent in a header");
                 } else {
                     $clear = false;
                     $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN'] = $token;

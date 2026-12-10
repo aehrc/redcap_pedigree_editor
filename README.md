@@ -129,6 +129,14 @@ Once installed the module has a number of system-wide options:
    pedigree is stored with its escaped quotes written as `\u0022` (see *Moving a project* below), which adds a little to
    linked pedigrees, so a project with large, heavily linked families may want *Compress Large Diagrams*.
  - *Ontology Server URL* - The URL for FHIR ontology server used to lookup disorders, phenotypes and genes.
+ - *Ontology Server request timeout (seconds)* - How long to wait for the Ontology Server (and the token endpoint)
+   before giving up, for the whole request. Leave blank for 10 seconds.
+ - *Follow HTTP redirects from the Ontology Server and token endpoint* - Unticked (the default), a redirect from either
+   server is a failed request: the module only talks to the URLs entered here, and saving the settings names where a
+   redirect pointed, so that URL can be entered instead (the better fix). Ticked, redirects are followed as REDCap
+   itself follows them (up to 10, http and https only). They are never followed when PHP's curl extension is
+   unavailable or can't complete the request, since the access token would go with them. See
+   [Upgrade Issues](#upgrade-issues).
  - *Authentication Type* - The authentication to use when communicating with the FHIR server. This can be either `none`
       or `OAuth2 Client Credentials`. The client credentials flow uses a client id and secret to obtain an access token.
    - *OAuth2 token endpoint*  - The token endpoint used to obtain the access token. This is required for `Oauth2 Client Credentials` authentication type.
@@ -1116,6 +1124,15 @@ fetus dates of death, the adoption of a person with no parents in the pedigree, 
 rows. An advanced-mode Questionnaire that still uses an old URL is refused when the module settings are saved, naming
 the URL to use. `scripts/rewrite-fhir-urls.js <file>...` rewrites a project's XML or a data export to the new URLs
 (compressed values included) before it is imported again.
+
+**Redirects from the Ontology Server are no longer followed by default.** Earlier versions followed up to 10 HTTP
+redirects from the Ontology Server and the OAuth2 token endpoint, to any host, taking the access token or client
+credentials with them. Now a redirect is a failed request unless *Follow HTTP redirects from the Ontology Server and
+token endpoint* is ticked. A site whose server redirects (for example from `http://` to `https://`, or to a new path)
+will find lookups in the editor failing after the upgrade, with an error saying an administrator needs to check the
+*Ontology Server URL*. Saving the module settings names where the redirect points: enter that URL (the better fix), or
+tick the setting. The editor also now gets the server's response re-encoded, so markup in a display name can't run as
+script, and a response that isn't JSON is an error rather than being passed on.
 
 ## Terminology Changes
 

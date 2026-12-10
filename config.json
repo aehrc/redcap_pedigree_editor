@@ -92,6 +92,16 @@
 			"default" : "10"
 		},
 		{
+			"key" : "system_follow_redirects_info",
+			"name" : "Leave this unticked unless the Ontology Server or token endpoint needs it. If either answers with an HTTP redirect, the request fails, and saving these settings names where it pointed: entering that URL is the better fix. Tick it to follow redirects (up to 10, http and https only) as REDCap itself does. Redirects are never followed when PHP's curl extension is unavailable or can't complete the request.",
+			"type" : "descriptive"
+		},
+		{
+			"key" : "system_follow_redirects",
+			"name" : "Follow HTTP redirects from the Ontology Server and token endpoint",
+			"type" : "checkbox"
+		},
+		{
 			"key": "authentication_type_info",
 			"name": "The fhir server may require some form of authentication, currently only OAuth2 Client Credentials is supported. Communication with the FHIR server is made by the redcap server, not the users browser.",
 			"type": "descriptive"

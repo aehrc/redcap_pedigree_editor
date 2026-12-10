@@ -40,3 +40,24 @@ function json_error_body(array $body): string
             | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
     );
 }
+
+/**
+ * A response body from the FHIR server, made safe to send on to the browser: decoded and encoded
+ * again by json_for_response, so it's the same JSON once decoded but <, > and & can't run as
+ * script even if a browser renders it as HTML. Null if it isn't JSON, or can't be encoded again.
+ * Objects stay objects ({} isn't turned into []).
+ *
+ * @psalm-taint-escape has_quotes
+ */
+function fhir_response_for_browser(string $body): ?string
+{
+    $decoded = json_decode($body);
+    if ($decoded === null && json_last_error() !== JSON_ERROR_NONE) {
+        return null;
+    }
+    try {
+        return json_for_response($decoded);
+    } catch (\JsonException $e) {
+        return null;
+    }
+}
