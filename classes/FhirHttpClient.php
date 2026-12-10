@@ -91,7 +91,7 @@ class FhirHttpClient
     {
         // (no scheme: any "x:" at the start is a port, not a scheme like mailto: - and what isn't
         // a host name, like '' or '/token', still has no host after the http://, so is refused)
-        if (preg_match('#^[a-z][a-z0-9+.-]*:(?!\d+(/|$))#i', $url) !== 1) {
+        if (preg_match('~^[a-z][a-z0-9+.-]*:(?!\d+([/?#]|$))~i', $url) !== 1) {
             $url = 'http://' . $url;
         }
         $parts = parse_url($url);

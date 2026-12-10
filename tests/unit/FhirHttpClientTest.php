@@ -916,6 +916,8 @@ class FhirHttpClientTest extends TestCase
 
         $client->get('localhost:8080/fhir/metadata');
         $this->assertSame('http://localhost:8080/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a port, not a scheme');
+        $client->get('localhost:8080?x=1');
+        $this->assertSame('http://localhost:8080?x=1', FakeCurl::last()[CURLOPT_URL], 'a port before a query');
         $client->get('https://ts.example.test/fhir/metadata');
         $this->assertSame('https://ts.example.test/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a scheme is kept');
     }
