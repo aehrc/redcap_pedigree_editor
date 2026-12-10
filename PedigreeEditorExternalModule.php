@@ -680,12 +680,12 @@ EOD;
         $retry = $token !== null && $this->tokenFromCache && ($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED'] ?? null) === $token;
         $client = $this->fhirHttpClient();
         $result = $client->getWithTokenRetry((string) $fullUrl, [], $token, $retry, function () use ($token, &$sent) {
-            $this->forgetClientCredentialsToken($token);
+            $this->forgetClientCredentialsToken();
             $new = $this->getAuthToken();
             $sent = $new !== false ? (string) $new : null;
             return $new;
         });
-        if ($sent !== null && $result !== null && ($result !== false || $client->refusedWithStatus() !== 401)) {
+        if ($sent !== null && FhirAuthToken::wasAccepted($result, $client->refusedWithStatus())) {
             // (the server took this token: a later 401 to it means it was revoked)
             $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED'] = $sent;
         }
@@ -1485,23 +1485,16 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            $this->forgetClientCredentialsToken(null);
+            $this->forgetClientCredentialsToken();
             return false;
         }
         // (the checked token itself, not read back from the session, so Psalm can follow it)
         return $token;
     }
 
-    /**
-     * Drops the cached client-credentials token, so the next lookup fetches a new one - only if
-     * it is still $refused (another request in the session may have stored a new one since),
-     * or whatever is cached if $refused is null.
-     */
-    private function forgetClientCredentialsToken(?string $refused): void
+    /** Drops the cached client-credentials token, so the next lookup fetches a new one. */
+    private function forgetClientCredentialsToken(): void
     {
-        if ($refused !== null && ($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN'] ?? null) !== $refused) {
-            return;
-        }
         unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_EXPIRES'], $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN'],
             $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED']);
     }
