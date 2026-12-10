@@ -82,11 +82,18 @@ class FhirHttpClient
 
     /**
      * Whether $url is an absolute http(s) URL with a host - anything else (an empty setting, a
-     * path) is refused before curl or the fallback see it: the fallback's file_get_contents()
-     * would throw on an empty one, or open a local file.
+     * path, another scheme) is refused before curl or the fallback see it: the fallback's
+     * file_get_contents() would throw on an empty one, or open a local file. A URL with no scheme
+     * at all (a host and path, e.g. "tx.ontoserver.csiro.au/fhir") gets http://, which is what
+     * curl has always assumed for one - so a setting saved that way keeps working.
      */
-    private function acceptsUrl(string $url): bool
+    private function acceptsUrl(string &$url): bool
     {
+        // (no scheme: any "x:" at the start is a port, not a scheme like mailto: - and what isn't
+        // a host name, like '' or '/token', still has no host after the http://, so is refused)
+        if (preg_match('#^[a-z][a-z0-9+.-]*:(?!\d+(/|$))#i', $url) !== 1) {
+            $url = 'http://' . $url;
+        }
         $parts = parse_url($url);
         $scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
         if (($scheme === 'http' || $scheme === 'https') && is_array($parts) && ($parts['host'] ?? '') !== '') {

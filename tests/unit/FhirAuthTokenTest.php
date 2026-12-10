@@ -39,6 +39,10 @@ class FhirAuthTokenTest extends TestCase
         $this->assertTrue(FhirAuthToken::wasAccepted(false, 400));
         $this->assertTrue(FhirAuthToken::wasAccepted(false, 499));
         $this->assertFalse(FhirAuthToken::wasAccepted(false, 401));
+        $this->assertFalse(FhirAuthToken::wasAccepted(false, 407), "a proxy's");
+        $this->assertFalse(FhirAuthToken::wasAccepted(false, 408), "a gateway's");
+        $this->assertFalse(FhirAuthToken::wasAccepted(false, 429), "a gateway's");
+        $this->assertTrue(FhirAuthToken::wasAccepted(false, 422));
         $this->assertFalse(FhirAuthToken::wasAccepted(false, null), 'a timeout or a connection failure');
         $this->assertFalse(FhirAuthToken::wasAccepted(false, 500));
         $this->assertFalse(FhirAuthToken::wasAccepted(false, 399));

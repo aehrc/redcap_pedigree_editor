@@ -855,7 +855,8 @@ class FhirHttpClientTest extends TestCase
     /** @return list<array{0: string}> */
     public static function urlsThatAreNotHttp(): array
     {
-        return [[''], ['/token'], ['file:///etc/passwd'], ['ftp://auth.example.test/token'], ['https://'], ['http:/token'], ['auth.example.test/token']];
+        return [[''], ['/token'], ['file:///etc/passwd'], ['ftp://auth.example.test/token'], ['https://'], ['http:/token'], ['mailto:a@example.test'],
+            ['javascript:alert(1)']];
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('urlsThatAreNotHttp')]
@@ -903,5 +904,19 @@ class FhirHttpClientTest extends TestCase
 
         $this->assertFalse($client->get(self::SERVER . '/metadata'));
         $this->assertFalse($client->post(self::SERVER . '/ValueSet/$expand', '{}', 'application/json'));
+    }
+
+    public function testAUrlWithNoSchemeIsSentAsHttpAsCurlAlwaysAssumed(): void
+    {
+        $client = new FhirHttpClient(10, false);
+
+        $this->assertNotFalse($client->get('tx.ontoserver.csiro.au/fhir/metadata'));
+
+        $this->assertSame('http://tx.ontoserver.csiro.au/fhir/metadata', FakeCurl::last()[CURLOPT_URL]);
+
+        $client->get('localhost:8080/fhir/metadata');
+        $this->assertSame('http://localhost:8080/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a port, not a scheme');
+        $client->get('https://ts.example.test/fhir/metadata');
+        $this->assertSame('https://ts.example.test/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a scheme is kept');
     }
 }

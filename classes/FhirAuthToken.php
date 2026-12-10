@@ -11,15 +11,17 @@ class FhirAuthToken
 {
     /**
      * Whether a lookup's answer shows the Ontology Server accepted the client-credentials token it
-     * carried: a result, or a refusal other than 401 (a 403, or a 404 for an unknown code, came
-     * after the token was checked). A timeout, a connection or certificate failure, a 5xx, or no
-     * lookup at all (null) shows nothing.
+     * carried: a result, or a refusal that comes after the token was checked (a 403, a 404 for an
+     * unknown code, a 400 or 422 for a bad request). Not a 401, nor a proxy's 407 or a gateway's
+     * 408 or 429, which can come before any token check; a timeout, a connection or certificate
+     * failure, a 5xx, or no lookup at all (null) shows nothing either.
      *
      * @param string|false|null $result
      */
     public static function wasAccepted($result, ?int $status): bool
     {
-        return is_string($result) || ($result === false && $status !== null && $status >= 400 && $status < 500 && $status !== 401);
+        return is_string($result) || ($result === false && $status !== null && $status >= 400 && $status < 500
+            && !in_array($status, [401, 407, 408, 429], true));
     }
 
     /**
