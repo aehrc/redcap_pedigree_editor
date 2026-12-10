@@ -679,7 +679,7 @@ EOD;
         $sent = $token;
         $retry = $token !== null && $this->tokenFromCache && ($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED'] ?? null) === $token;
         $client = $this->fhirHttpClient();
-        $result = $client->getWithTokenRetry((string) $fullUrl, [], $token, $retry, function () use ($token, &$sent) {
+        $result = $client->getWithTokenRetry((string) $fullUrl, [], $token, $retry, function () use (&$sent) {
             $this->forgetClientCredentialsToken();
             $new = $this->getAuthToken();
             $sent = $new !== false ? (string) $new : null;
