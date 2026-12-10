@@ -34,6 +34,14 @@ namespace AEHRC\PedigreeEditorExternalModule {
         /** curl_getinfo(CURLINFO_HTTP_CONNECTCODE): a proxy's answer to an https CONNECT. */
         public static int $connectCode = 0;
 
+        /**
+         * Answers for the next requests, in order, each [body, http_code]: a request takes the
+         * first, and the static $response/$httpCode report it. Empty = always $response/$httpCode.
+         *
+         * @var list<array{0: string|false, 1: int}>
+         */
+        public static array $queue = [];
+
         public static function reset(): void
         {
             self::$requests = [];
@@ -44,6 +52,7 @@ namespace AEHRC\PedigreeEditorExternalModule {
             self::$errno = 0;
             self::$sameHost = false;
             self::$connectCode = 0;
+            self::$queue = [];
         }
 
         /** @return array<int, mixed> the latest request's options */
@@ -80,6 +89,9 @@ namespace AEHRC\PedigreeEditorExternalModule {
     function curl_exec(FakeCurlHandle $handle)
     {
         FakeCurl::$requests[] = $handle->options;
+        if (FakeCurl::$queue !== []) {
+            [FakeCurl::$response, FakeCurl::$httpCode] = array_shift(FakeCurl::$queue);
+        }
         return FakeCurl::$response;
     }
 

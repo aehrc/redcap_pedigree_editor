@@ -1158,6 +1158,14 @@ administrator needs to check the settings. The settings check now gets the token
 `/metadata` request, as lookups do, so a server that protects `/metadata` passes. A token endpoint that answers a POST with a 303 now gets a GET, as HTTP
 defines.
 
+**A token the Ontology Server stops accepting is replaced.** The OAuth2 access token is kept for the session until
+shortly before it expires. If the Ontology Server refuses it before then (HTTP 401: the token was revoked, or the
+server rotated its signing key or restarted), the module now drops it, fetches a new one and sends the lookup once
+more, instead of failing every lookup until the token expires. A 403, or a 401 to a token just fetched, isn't retried.
+An empty *OAuth2 token endpoint* is now reported as empty when the settings are saved (it used to fail with a server
+error), and the `file_get_contents` fallback now keeps the body of a refused answer, so the settings check shows the
+token endpoint's OAuth2 error on that path too.
+
 ## Terminology Changes
 
 | Field                | <v0.3 Value                                             | v0.3 Value                                              |

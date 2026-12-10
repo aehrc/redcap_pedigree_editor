@@ -51,6 +51,9 @@ class FhirHttpClient
     /** Whether the latest request failed because the server's TLS certificate couldn't be verified. */
     private bool $lastTlsFailure = false;
 
+    /** Whether the latest request wasn't sent: its URL was empty or not an absolute http(s) URL. */
+    private bool $lastInvalidUrl = false;
+
     /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
     private bool $lastCaBundleFailure = false;
 
@@ -78,12 +81,58 @@ class FhirHttpClient
     }
 
     /**
+     * Whether $url is an absolute http(s) URL with a host - anything else (an empty setting, a
+     * path) is refused before curl or the fallback see it: the fallback's file_get_contents()
+     * would throw on an empty one, or open a local file.
+     */
+    private function acceptsUrl(string $url): bool
+    {
+        $parts = parse_url($url);
+        $scheme = is_array($parts) ? strtolower((string) ($parts['scheme'] ?? '')) : '';
+        if (($scheme === 'http' || $scheme === 'https') && is_array($parts) && ($parts['host'] ?? '') !== '') {
+            return true;
+        }
+        $this->lastInvalidUrl = true;
+        error_log('PedigreeEditorExternalModule: no request sent - ' . ($url === '' ? 'the URL is empty' : json_encode(self::requestForLogging($url), JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES)
+            . ' is not an http(s) URL'));
+        return false;
+    }
+
+    /**
+     * get() with a client-credentials token, and one retry with a new token when the server
+     * answers 401 to one from the session cache (revoked, or signed with a key the server has
+     * rotated out). A token fetched for this lookup isn't retried, nor is a 403.
+     *
+     * @param list<string> $headers the request's headers, without the token
+     * @param string|null $token the token, or null if the server takes none
+     * @param callable(): (string|false) $freshToken drops the cached token and fetches a new one
+     * @return string|false|null the body, false if the request failed, or null if the new token
+     *     couldn't be fetched (no second request was sent; this client's failure is the token's)
+     */
+    public function getWithTokenRetry(string $fullUrl, array $headers, ?string $token, bool $tokenFromCache, callable $freshToken)
+    {
+        $result = $this->get($fullUrl, $token !== null ? array_merge($headers, ['Authorization: Bearer ' . $token]) : $headers);
+        if ($result === false && $token !== null && $tokenFromCache && $this->lastHttpStatus === 401) {
+            error_log('PedigreeEditorExternalModule: the Ontology Server refused the cached access token - fetching a new one');
+            $token = $freshToken();
+            if ($token === false) {
+                return null;
+            }
+            $result = $this->get($fullUrl, array_merge($headers, ['Authorization: Bearer ' . $token]));
+        }
+        return $result;
+    }
+
+    /**
      * @param list<string> $headers
      * @return string|false the response body, or false if the request failed
      */
     public function get(string $fullUrl, array $headers = [])
     {
         $this->resetRequestState();
+        if (!$this->acceptsUrl($fullUrl)) {
+            return false;
+        }
         $result = $this->curlRequest($fullUrl, $headers, null, null);
         if ($result !== null) {
             return $result;
@@ -109,6 +158,9 @@ class FhirHttpClient
     public function post(string $fullUrl, $postData, string $contentType, array $headers = [])
     {
         $this->resetRequestState();
+        if (!$this->acceptsUrl($fullUrl)) {
+            return false;
+        }
         if (!is_array($postData)) {
             $paramString = $postData;
         } elseif ($contentType === 'application/json') {
@@ -181,6 +233,9 @@ class FhirHttpClient
      */
     public function failureReason(string $server): string
     {
+        if ($this->lastInvalidUrl) {
+            return " - the $server's URL is missing or is not an http(s) URL.";
+        }
         if ($this->lastCaBundleFailure) {
             return " - PHP's CA bundle on the REDCap server could not be loaded, so the $server's certificate could not be checked.";
         }
@@ -208,7 +263,7 @@ class FhirHttpClient
      */
     public function failureNeedsAdmin(): bool
     {
-        return $this->lastTlsFailure || $this->lastCaBundleFailure || $this->failedOnRedirect()
+        return $this->lastInvalidUrl || $this->lastTlsFailure || $this->lastCaBundleFailure || $this->failedOnRedirect()
             || in_array($this->lastHttpStatus, [401, 403, 407], true);
     }
 
@@ -234,6 +289,9 @@ class FhirHttpClient
      */
     public function requestFailureAdvice(string $probeSuffix = ''): string
     {
+        if ($this->lastInvalidUrl) {
+            return ' - the URL is missing or is not an http(s) URL';
+        }
         if ($this->lastCaBundleFailure) {
             return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
                 . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
@@ -436,14 +494,19 @@ class FhirHttpClient
                     . 'Proxy-Authorization: Basic ' . base64_encode(PROXY_USERNAME_PASSWORD) . "\r\n";
             }
         }
+        // (ignore_errors: a refusal's body comes back too, for its OAuth2 error)
+        $httpOptions['ignore_errors'] = true;
         [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions,
             ['verify_peer' => !$this->skipTls, 'verify_peer_name' => !$this->skipTls]);
+        $status = self::responseStatus($responseHeaders);
+        if ($status !== null && $status >= 400) {
+            $this->lastHttpStatus = $status;
+            $this->lastErrorBody = is_string($content) ? substr($content, 0, 2000) : null;
+            error_log('PedigreeEditorExternalModule: ' . self::requestForLogging($fullUrl) . ' answered HTTP ' . $status);
+            return [false, $responseHeaders];
+        }
         if ($content === false) {
-            $status = self::responseStatus($responseHeaders);
-            if ($status !== null && $status >= 400) {
-                $this->lastHttpStatus = $status;
-                error_log('PedigreeEditorExternalModule: ' . self::requestForLogging($fullUrl) . ' answered HTTP ' . $status);
-            } elseif (self::isCertificateWarning($warnings)) {
+            if (self::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
                     . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
@@ -479,6 +542,7 @@ class FhirHttpClient
     private function resetRequestState(): void
     {
         $this->lastRefusedRedirect = null;
+        $this->lastInvalidUrl = false;
         $this->lastRefusalByFallback = false;
         $this->lastRedirectIncomplete = false;
         $this->lastTlsFailure = false;

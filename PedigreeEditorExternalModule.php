@@ -44,6 +44,9 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
     /** Whether the latest getAuthToken() needed a client-credentials token and couldn't get one. */
     private bool $tokenFailed = false;
 
+    /** Whether the latest getAuthToken()'s client-credentials token came from the session cache. */
+    private bool $tokenFromCache = false;
+
     private const NEEDS_ADMIN = ' An administrator needs to check the Ontology Server settings in the Pedigree Editor module'
         . ' settings.';
 
@@ -56,7 +59,9 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
         $metadataHeaders = [];
         $metadataErrors = '';
         $authType = $settings['authentication_type'];
-        if ($authType === 'cc') {
+        if ($authType === 'cc' && trim((string) ($settings['cc_token_endpoint'] ?? '')) === '') {
+            $errors .= "The OAuth2 token endpoint is empty: enter the URL client credentials are exchanged at for a token\n";
+        } elseif ($authType === 'cc') {
             $authEndpoint = $settings['cc_token_endpoint'];
             $clientId = $settings['cc_client_id'];
             $clientSecret = $settings['cc_client_secret'];
@@ -661,25 +666,27 @@ EOD;
      */
     private function outputGet($fullUrl)
     {
-        $headers = [];
         $authToken = $this->getAuthToken();
         if ($this->tokenFailed) {
             // (no lookup without the token it needs: it would only be refused)
-            // (whatever the token endpoint said: only an administrator can fix the token settings)
-            $why = $this->fhirHttp !== null ? $this->fhirHttp->failureReason('token endpoint') : '';
-            header('Content-type: application/json');
-            http_response_code(400);
-            // (only a timeout is worth a retry: anything else about the token is the settings)
-            $timedOut = $this->fhirHttp !== null && $this->fhirHttp->timedOut();
-            echo json_error_body(['error' => 'Internal Error', 'error_description' => 'Failed to get an access token for the FHIR server'
-                . ($why !== '' ? $why : '.') . ($timedOut ? '' : self::NEEDS_ADMIN)]);
+            $this->outputTokenFailure();
             return;
         }
-        if ($authToken !== false) {
-            // (the token just checked - a second fetch could fail and leave an empty Bearer)
-            $headers[] = 'Authorization: Bearer ' . $authToken;
+        // (the token just checked - a second fetch could fail and leave an empty Bearer - and a
+        // new one if the server refuses a cached one)
+        $client = $this->fhirHttpClient();
+        $result = $client->getWithTokenRetry((string) $fullUrl, [], $authToken !== false ? (string) $authToken : null,
+            $this->tokenFromCache, function () {
+                $this->forgetClientCredentialsToken();
+                return $this->getAuthToken();
+            });
+        if ($result === null) {
+            // (fhirHttp is the new token request's client, which says why it failed)
+            $this->outputTokenFailure();
+            return;
         }
-        $result = $this->httpGet($fullUrl, $headers);
+        // (a new token's request had its own client: the lookup's says why the lookup failed)
+        $this->fhirHttp = $client;
 
         if ($result === false) {
             $description = 'Failed to retrieve data from FHIR server - ' . FhirHttpClient::urlForLogging($fullUrl);
@@ -708,6 +715,19 @@ EOD;
         }
         header('Content-type: application/json');
         echo $body;
+    }
+
+    /** The editor's JSON error when no access token could be obtained, so no lookup was sent. */
+    private function outputTokenFailure(): void
+    {
+        // (whatever the token endpoint said: only an administrator can fix the token settings)
+        $why = $this->fhirHttp !== null ? $this->fhirHttp->failureReason('token endpoint') : '';
+        header('Content-type: application/json');
+        http_response_code(400);
+        // (only a timeout is worth a retry: anything else about the token is the settings)
+        $timedOut = $this->fhirHttp !== null && $this->fhirHttp->timedOut();
+        echo json_error_body(['error' => 'Internal Error', 'error_description' => 'Failed to get an access token for the FHIR server'
+            . ($why !== '' ? $why : '.') . ($timedOut ? '' : self::NEEDS_ADMIN)]);
     }
 
     // Bounds every outbound call to the ontology/FHIR server: the connection and the whole request
@@ -1362,15 +1382,6 @@ EOD;
     }
 
     /**
-     * @param list<string> $headers
-     * @return string|false
-     */
-    private function httpGet($fullUrl, $headers)
-    {
-        return $this->fhirHttpClient()->get((string) $fullUrl, $headers);
-    }
-
-    /**
      * @param array<string, mixed>|string $postData
      * @param list<string> $headers
      * @return string|false
@@ -1383,6 +1394,7 @@ EOD;
     private function getAuthToken()
     {
         $this->tokenFailed = false;
+        $this->tokenFromCache = false;
         $authType = $this->getSystemSetting('authentication_type');
         if ($authType === 'cc') {
             $authEndpoint = $this->getSystemSetting('cc_token_endpoint');
@@ -1407,6 +1419,7 @@ EOD;
                 // check came in is fetched again)
                 $cached = FhirAuthToken::bearerToken($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN']);
                 if ($cached !== null) {
+                    $this->tokenFromCache = true;
                     return $cached;
                 }
             }
@@ -1463,11 +1476,17 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_EXPIRES']);
-            unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN']);
+            $this->forgetClientCredentialsToken();
             return false;
         }
         // (the checked token itself, not read back from the session, so Psalm can follow it)
         return $token;
+    }
+
+    /** Drops the cached client-credentials token, so the next lookup fetches a new one. */
+    private function forgetClientCredentialsToken(): void
+    {
+        unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_EXPIRES']);
+        unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN']);
     }
 }
