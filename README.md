@@ -1161,7 +1161,9 @@ defines.
 **A token the Ontology Server stops accepting is replaced.** The OAuth2 access token is kept for the session until
 shortly before it expires. If the Ontology Server refuses it before then (HTTP 401: the token was revoked, or the
 server rotated its signing key or restarted), the module now drops it, fetches a new one and sends the lookup once
-more, instead of failing every lookup until the token expires. A 403, or a 401 to a token just fetched, isn't retried.
+more, instead of failing every lookup until the token expires. Only a token the server has accepted before is
+replaced: one it has never accepted (wrong client, audience or scope) isn't fetched again on every lookup, and a 403
+isn't retried either.
 An empty *OAuth2 token endpoint* is now reported as empty when the settings are saved (it used to fail with a server
 error), and the `file_get_contents` fallback now keeps the body of a refused answer, so the settings check shows the
 token endpoint's OAuth2 error on that path too.

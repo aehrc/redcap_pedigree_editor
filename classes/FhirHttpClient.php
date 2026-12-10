@@ -100,8 +100,9 @@ class FhirHttpClient
 
     /**
      * get() with a client-credentials token, and one retry with a new token when the server
-     * answers 401 to one from the session cache (revoked, or signed with a key the server has
-     * rotated out). A token fetched for this lookup isn't retried, nor is a 403.
+     * answers 401 to one the caller says is worth replacing - a cached token the server has
+     * accepted before (revoked since, or signed with a key the server has rotated out). Nothing
+     * else is retried: a token fetched for this lookup, one never accepted, or a 403.
      *
      * @param list<string> $headers the request's headers, without the token
      * @param string|null $token the token, or null if the server takes none
@@ -109,10 +110,10 @@ class FhirHttpClient
      * @return string|false|null the body, false if the request failed, or null if the new token
      *     couldn't be fetched (no second request was sent; this client's failure is the token's)
      */
-    public function getWithTokenRetry(string $fullUrl, array $headers, ?string $token, bool $tokenFromCache, callable $freshToken)
+    public function getWithTokenRetry(string $fullUrl, array $headers, ?string $token, bool $retryOnRefusal, callable $freshToken)
     {
         $result = $this->get($fullUrl, $token !== null ? array_merge($headers, ['Authorization: Bearer ' . $token]) : $headers);
-        if ($result === false && $token !== null && $tokenFromCache && $this->lastHttpStatus === 401) {
+        if ($result === false && $token !== null && $retryOnRefusal && $this->lastHttpStatus === 401) {
             error_log('PedigreeEditorExternalModule: the Ontology Server refused the cached access token - fetching a new one');
             $token = $freshToken();
             if ($token === false) {

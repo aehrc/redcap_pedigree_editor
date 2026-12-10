@@ -62,7 +62,7 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
         if ($authType === 'cc' && trim((string) ($settings['cc_token_endpoint'] ?? '')) === '') {
             $errors .= "The OAuth2 token endpoint is empty: enter the URL client credentials are exchanged at for a token\n";
         } elseif ($authType === 'cc') {
-            $authEndpoint = $settings['cc_token_endpoint'];
+            $authEndpoint = trim((string) $settings['cc_token_endpoint']);
             $clientId = $settings['cc_client_id'];
             $clientSecret = $settings['cc_client_secret'];
             // get the access token
@@ -673,13 +673,22 @@ EOD;
             return;
         }
         // (the token just checked - a second fetch could fail and leave an empty Bearer - and a
-        // new one if the server refuses a cached one)
+        // new one if the server refuses a cached one it has accepted before: one it never has
+        // isn't fetched again on every lookup)
+        $token = $authToken !== false ? (string) $authToken : null;
+        $sent = $token;
+        $retry = $token !== null && $this->tokenFromCache && ($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED'] ?? null) === $token;
         $client = $this->fhirHttpClient();
-        $result = $client->getWithTokenRetry((string) $fullUrl, [], $authToken !== false ? (string) $authToken : null,
-            $this->tokenFromCache, function () {
-                $this->forgetClientCredentialsToken();
-                return $this->getAuthToken();
-            });
+        $result = $client->getWithTokenRetry((string) $fullUrl, [], $token, $retry, function () use ($token, &$sent) {
+            $this->forgetClientCredentialsToken($token);
+            $new = $this->getAuthToken();
+            $sent = $new !== false ? (string) $new : null;
+            return $new;
+        });
+        if ($sent !== null && $result !== null && ($result !== false || $client->refusedWithStatus() !== 401)) {
+            // (the server took this token: a later 401 to it means it was revoked)
+            $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED'] = $sent;
+        }
         if ($result === null) {
             // (fhirHttp is the new token request's client, which says why it failed)
             $this->outputTokenFailure();
@@ -1397,7 +1406,7 @@ EOD;
         $this->tokenFromCache = false;
         $authType = $this->getSystemSetting('authentication_type');
         if ($authType === 'cc') {
-            $authEndpoint = $this->getSystemSetting('cc_token_endpoint');
+            $authEndpoint = trim((string) $this->getSystemSetting('cc_token_endpoint'));
             $clientId = $this->getSystemSetting('cc_client_id');
             $clientSecret = $this->getSystemSetting('cc_client_secret');
 
@@ -1476,17 +1485,24 @@ EOD;
             error_log("Failed to negotiate auth token : {$error_code} - {$error_message}");
         }
         if ($clear) {
-            $this->forgetClientCredentialsToken();
+            $this->forgetClientCredentialsToken(null);
             return false;
         }
         // (the checked token itself, not read back from the session, so Psalm can follow it)
         return $token;
     }
 
-    /** Drops the cached client-credentials token, so the next lookup fetches a new one. */
-    private function forgetClientCredentialsToken(): void
+    /**
+     * Drops the cached client-credentials token, so the next lookup fetches a new one - only if
+     * it is still $refused (another request in the session may have stored a new one since),
+     * or whatever is cached if $refused is null.
+     */
+    private function forgetClientCredentialsToken(?string $refused): void
     {
-        unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_EXPIRES']);
-        unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN']);
+        if ($refused !== null && ($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN'] ?? null) !== $refused) {
+            return;
+        }
+        unset($_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_EXPIRES'], $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN'],
+            $_SESSION['PEDIGREE_FHIR_ONTOLOGY_TOKEN_ACCEPTED']);
     }
 }
