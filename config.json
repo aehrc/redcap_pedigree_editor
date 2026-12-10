@@ -102,6 +102,16 @@
 			"type" : "checkbox"
 		},
 		{
+			"key" : "system_skip_tls_verify_info",
+			"name" : "Leave this unticked unless the Ontology Server or token endpoint needs it. The module checks their TLS certificates, so nobody between REDCap and them can read the credentials or change the answers. If a certificate can't be verified (self-signed, from an internal certificate authority, expired, or for another host name), the request fails, and saving these settings says so. The better fixes are a certificate from a public certificate authority, or adding your certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile). Tick it only if neither is possible.",
+			"type" : "descriptive"
+		},
+		{
+			"key" : "system_skip_tls_verify",
+			"name" : "Skip TLS certificate checks for the Ontology Server and token endpoint",
+			"type" : "checkbox"
+		},
+		{
 			"key": "authentication_type_info",
 			"name": "The fhir server may require some form of authentication, currently only OAuth2 Client Credentials is supported. Communication with the FHIR server is made by the redcap server, not the users browser.",
 			"type": "descriptive"
