@@ -743,4 +743,45 @@ class FhirHttpClientTest extends TestCase
 
         $this->assertStringStartsWith(' - the proxy refused the request (HTTP 407)', $client->requestFailureAdvice('/metadata'));
     }
+
+    public function testAnOauthErrorOn400StillPointsAtTheAuthenticationSettings(): void
+    {
+        FakeCurl::$response = '{"error":"unauthorized_client"}';
+        FakeCurl::$httpCode = 400;
+        $client = new FhirHttpClient(10, false);
+
+        $client->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded');
+
+        $this->assertSame(' - the server answered HTTP 400 (check the authentication settings): unauthorized_client', $client->requestFailureAdvice());
+    }
+
+    public function testAProxyRefusingAnHttpsConnectIsNamedAndNotRetriedOnTheFallback(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->curl = true;
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 56;
+        FakeCurl::$connectCode = 407;
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertSame([], $client->streamRequests);
+        $this->assertStringStartsWith(' - the proxy refused the request (HTTP 407)', $client->requestFailureAdvice('/metadata'));
+        $this->assertTrue($client->failureNeedsAdmin());
+    }
+
+    public function testATimeoutIsNamedForTheBrowserAndIsNotAnAdminProblem(): void
+    {
+        $client = new FhirHttpClient(7, false);
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = CURLE_OPERATION_TIMEDOUT;
+
+        $client->get(self::SERVER . '/metadata');
+
+        $this->assertTrue($client->timedOut());
+        $this->assertSame(' - the Ontology Server did not answer within 7 seconds.', $client->failureReason('Ontology Server'));
+        $this->assertFalse($client->failureNeedsAdmin());
+    }
 }

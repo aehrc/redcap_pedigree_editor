@@ -31,6 +31,9 @@ namespace AEHRC\PedigreeEditorExternalModule {
 
         public static bool $sameHost = false;
 
+        /** curl_getinfo(CURLINFO_HTTP_CONNECTCODE): a proxy's answer to an https CONNECT. */
+        public static int $connectCode = 0;
+
         public static function reset(): void
         {
             self::$requests = [];
@@ -40,6 +43,7 @@ namespace AEHRC\PedigreeEditorExternalModule {
             self::$redirectCount = 0;
             self::$errno = 0;
             self::$sameHost = false;
+            self::$connectCode = 0;
         }
 
         /** @return array<int, mixed> the latest request's options */
@@ -83,8 +87,15 @@ namespace AEHRC\PedigreeEditorExternalModule {
      * @return array<string, mixed>
      * @psalm-suppress UnusedParam
      */
-    function curl_getinfo(FakeCurlHandle $handle): array
+    /**
+     * @psalm-suppress UnusedParam
+     * @return array<string, mixed>|int
+     */
+    function curl_getinfo(FakeCurlHandle $handle, ?int $option = null)
     {
+        if ($option === CURLINFO_HTTP_CONNECTCODE) {
+            return FakeCurl::$connectCode;
+        }
         return ['http_code' => FakeCurl::$httpCode, 'redirect_url' => FakeCurl::$redirectUrl, 'redirect_count' => FakeCurl::$redirectCount];
     }
 

@@ -669,8 +669,10 @@ EOD;
             $why = $this->fhirHttp !== null ? $this->fhirHttp->failureReason('token endpoint') : '';
             header('Content-type: application/json');
             http_response_code(400);
+            // (only a timeout is worth a retry: anything else about the token is the settings)
+            $timedOut = $this->fhirHttp !== null && $this->fhirHttp->timedOut();
             echo json_error_body(['error' => 'Internal Error', 'error_description' => 'Failed to get an access token for the FHIR server'
-                . ($why !== '' ? $why : '.') . self::NEEDS_ADMIN]);
+                . ($why !== '' ? $why : '.') . ($timedOut ? '' : self::NEEDS_ADMIN)]);
             return;
         }
         if ($authToken !== false) {
@@ -698,7 +700,7 @@ EOD;
         // passed on at all if it isn't JSON)
         $body = fhir_response_for_browser($result);
         if ($body === null) {
-            error_log('PedigreeEditorExternalModule: the Ontology Server sent a response that is not JSON, from ' . FhirHttpClient::urlForLogging($fullUrl));
+            error_log('PedigreeEditorExternalModule: the Ontology Server sent a response that is not JSON, from ' . FhirHttpClient::requestForLogging((string) $fullUrl));
             header('Content-type: application/json');
             http_response_code(400);
             echo json_error_body(['error' => 'Internal Error', 'error_description' => 'The FHIR server\'s response was not JSON - ' . FhirHttpClient::urlForLogging($fullUrl)]);
@@ -1424,7 +1426,8 @@ EOD;
             $responseJson = is_string($response) ? json_decode($response, true) : null;
             if ($response === false && $this->fhirHttp !== null && $this->fhirHttp->refusedWithStatus() !== null) {
                 error_log("Failed to negotiate auth token : " . FhirHttpClient::requestForLogging((string) $tokenEndpoint) . " answered HTTP "
-                    . $this->fhirHttp->refusedWithStatus() . $this->fhirHttp->oauthError());
+                    . $this->fhirHttp->refusedWithStatus()
+                    . ($this->fhirHttp->oauthError() !== '' ? ': ' . json_encode(substr($this->fhirHttp->oauthError(), 2), JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES) : ''));
             } elseif (!is_array($responseJson)) {
                 error_log("Failed to negotiate auth token : no parseable response from " . FhirHttpClient::urlForLogging($tokenEndpoint));
             } elseif (array_key_exists('access_token', $responseJson)) {

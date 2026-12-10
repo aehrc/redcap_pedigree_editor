@@ -163,6 +163,12 @@ class FhirHttpClient
         return $this->lastTlsFailure;
     }
 
+    /** Whether the latest request ran out of time: worth a retry, not an administrator. */
+    public function timedOut(): bool
+    {
+        return $this->lastTimedOut;
+    }
+
     /** The latest request's status, if the server refused it (400 or above), else null. */
     public function refusedWithStatus(): ?int
     {
@@ -188,6 +194,9 @@ class FhirHttpClient
         }
         if ($this->failedOnRedirect()) {
             return " - the $server redirected the request, and the module did not follow the redirect to the end.";
+        }
+        if ($this->lastTimedOut) {
+            return " - the $server did not answer within {$this->timeout} seconds.";
         }
         return '';
     }
@@ -245,7 +254,8 @@ class FhirHttpClient
         }
         if ($this->lastHttpStatus !== null) {
             return ' - the server answered HTTP ' . $this->lastHttpStatus
-                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '')
+                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 || $this->oauthError() !== ''
+                    ? ' (check the authentication settings)' : '')
                 . self::forDialog($this->oauthError());
         }
         if ($this->lastTimedOut) {
@@ -333,6 +343,8 @@ class FhirHttpClient
         }
         $response = curl_exec($curl);
         $info = curl_getinfo($curl);
+        // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
+        $connectCode = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
         $error = curl_errno($curl);
 
         $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
@@ -357,6 +369,12 @@ class FhirHttpClient
         }
         if ($status !== 0) {
             return is_string($response) ? $response : false;
+        }
+        if ($connectCode === 407) {
+            // (the proxy wants credentials: the fallback would go through the same proxy)
+            $this->lastHttpStatus = 407;
+            error_log('PedigreeEditorExternalModule: the proxy refused the request to ' . self::requestForLogging($fullUrl) . ' (HTTP 407)');
+            return false;
         }
         if ($error === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
