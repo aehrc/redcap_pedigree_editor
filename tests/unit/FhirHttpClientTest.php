@@ -784,4 +784,141 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame(' - the Ontology Server did not answer within 7 seconds.', $client->failureReason('Ontology Server'));
         $this->assertFalse($client->failureNeedsAdmin());
     }
+
+    // --- a refused cached token, URLs that aren't http(s), the fallback's refusals ---
+
+    /** @return list<string> the Bearer token each request carried, or '-' */
+    private static function bearersSent(): array
+    {
+        return array_map(static function (array $options): string {
+            foreach ($options[CURLOPT_HTTPHEADER] ?? [] as $header) {
+                if (str_starts_with($header, 'Authorization: Bearer ')) {
+                    return substr($header, 22);
+                }
+            }
+            return '-';
+        }, FakeCurl::$requests);
+    }
+
+    public function testARefusedCachedTokenIsReplacedAndTheLookupSentOnceMore(): void
+    {
+        FakeCurl::$queue = [['{}', 401], ['{"resourceType":"Parameters"}', 200]];
+        $fetched = 0;
+
+        $result = (new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/CodeSystem/$lookup', ['Accept: application/fhir+json'],
+            'old', true, function () use (&$fetched) {
+                $fetched++;
+                return 'new';
+            });
+
+        $this->assertSame('{"resourceType":"Parameters"}', $result);
+        $this->assertSame(1, $fetched);
+        $this->assertSame(['old', 'new'], self::bearersSent());
+        $this->assertContains('Accept: application/fhir+json', FakeCurl::last()[CURLOPT_HTTPHEADER]);
+        $this->assertStringContainsString('refused the cached access token', $this->logged());
+    }
+
+    public function testAFreshTokenA403AndNoTokenAreNotRetried(): void
+    {
+        $never = function () {
+            $this->fail('no new token');
+        };
+        FakeCurl::$httpCode = 401;
+        $this->assertFalse((new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/metadata', [], 'fresh', false, $never));
+        FakeCurl::$httpCode = 403;
+        $this->assertFalse((new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/metadata', [], 'old', true, $never));
+        FakeCurl::$httpCode = 401;
+        $this->assertFalse((new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/metadata', [], null, true, $never));
+
+        $this->assertSame(['fresh', 'old', '-'], self::bearersSent());
+    }
+
+    public function testNoSecondLookupWhenTheNewTokenCannotBeFetched(): void
+    {
+        FakeCurl::$httpCode = 401;
+
+        $result = (new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/metadata', [], 'old', true, fn () => false);
+
+        $this->assertNull($result);
+        $this->assertSame(['old'], self::bearersSent());
+    }
+
+    public function testALookupSendsAtMostTwoRequests(): void
+    {
+        FakeCurl::$httpCode = 401;
+
+        $this->assertFalse((new FhirHttpClient(10, false))->getWithTokenRetry(self::SERVER . '/metadata', [], 'old', true, fn () => 'new'));
+
+        $this->assertSame(['old', 'new'], self::bearersSent());
+    }
+
+    /** @return list<array{0: string}> */
+    public static function urlsThatAreNotHttp(): array
+    {
+        return [[''], ['/token'], ['file:///etc/passwd'], ['ftp://auth.example.test/token'], ['https://'], ['http:/token'], ['mailto:a@example.test'],
+            ['javascript:alert(1)']];
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('urlsThatAreNotHttp')]
+    public function testAUrlThatIsNotAnAbsoluteHttpUrlIsNotRequested(string $url): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->curl = true;
+        FakeCurl::$httpCode = 0;
+
+        $this->assertFalse($client->post($url, ['grant_type' => 'client_credentials'], 'application/x-www-form-urlencoded'));
+        $this->assertFalse($client->get($url));
+
+        $this->assertSame([], FakeCurl::$requests);
+        $this->assertSame([], $client->streamRequests);
+        $this->assertSame(' - the token endpoint\'s URL is missing or is not an http(s) URL.', $client->failureReason('token endpoint'));
+        $this->assertSame(' - the URL is missing or is not an http(s) URL', $client->requestFailureAdvice());
+        $this->assertTrue($client->failureNeedsAdmin());
+    }
+
+    public function testAnHttpUrlIsStillRequestedAfterARefusedOne(): void
+    {
+        $client = new FhirHttpClient(10, false);
+        $client->get('');
+
+        $this->assertNotFalse($client->get('HTTPS://ts.example.test/fhir/metadata'));
+        $this->assertSame('', $client->failureReason('Ontology Server'));
+    }
+
+    public function testTheFallbackKeepsARefusalsBodyForTheOauthError(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->streamResponse = ['{"error":"invalid_client","error_description":"Bad secret"}', ['HTTP/1.1 401 Unauthorized']];
+
+        $this->assertFalse($client->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded'));
+
+        $this->assertTrue($client->streamRequests[0]['options']['ignore_errors']);
+        $this->assertSame(': invalid_client - Bad secret', $client->oauthError());
+        $this->assertSame(401, $client->refusedWithStatus());
+    }
+
+    public function testTheFallbackNeverReturnsARefusalsBodyAsAResult(): void
+    {
+        $client = new FallbackFhirHttpClient(10, false);
+        $client->streamResponse = ['<html>Service Unavailable</html>', ['HTTP/1.1 503 Service Unavailable']];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertFalse($client->post(self::SERVER . '/ValueSet/$expand', '{}', 'application/json'));
+    }
+
+    public function testAUrlWithNoSchemeIsSentAsHttpAsCurlAlwaysAssumed(): void
+    {
+        $client = new FhirHttpClient(10, false);
+
+        $this->assertNotFalse($client->get('tx.ontoserver.csiro.au/fhir/metadata'));
+
+        $this->assertSame('http://tx.ontoserver.csiro.au/fhir/metadata', FakeCurl::last()[CURLOPT_URL]);
+
+        $client->get('localhost:8080/fhir/metadata');
+        $this->assertSame('http://localhost:8080/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a port, not a scheme');
+        $client->get('localhost:8080?x=1');
+        $this->assertSame('http://localhost:8080?x=1', FakeCurl::last()[CURLOPT_URL], 'a port before a query');
+        $client->get('https://ts.example.test/fhir/metadata');
+        $this->assertSame('https://ts.example.test/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a scheme is kept');
+    }
 }
