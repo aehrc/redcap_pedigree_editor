@@ -50,4 +50,38 @@ class JsonErrorBodyTest extends TestCase
         $data = ['error' => 'Invalid Request', 'error_description' => 'a/b <c> "d"'];
         $this->assertSame($data, json_decode(\AEHRC\PedigreeEditorExternalModule\json_error_body($data), true));
     }
+
+    // --- fhir_response_for_browser(): the FHIR server's response, passed on to the browser ---
+
+    public function testAFhirResponseIsTheSameJsonWithMarkupEscaped(): void
+    {
+        $from = '{"resourceType":"ValueSet","expansion":{"contains":[{"display":"<img src=x onerror=alert(1)> & \'q\' \\\\<"}]},"meta":{},"tags":[]}';
+
+        $body = \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($from);
+
+        $this->assertNotNull($body);
+        $this->assertStringNotContainsString('<', $body);
+        $this->assertStringNotContainsString('>', $body);
+        $this->assertStringNotContainsString('&', $body);
+        $this->assertStringNotContainsString("'", $body);
+        $this->assertEquals(json_decode($from), json_decode($body), 'the same JSON once decoded');
+    }
+
+    public function testAFhirResponseKeepsItsNumbersAsTheServerWroteThem(): void
+    {
+        $from = '{"valueDecimal":2.50,"one":1.0,"big":12345678901234567890}';
+
+        $this->assertSame($from, \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($from));
+    }
+
+    public function testAFhirResponseThatIsNotJsonIsNotPassedOn(): void
+    {
+        foreach (['<html><script>alert(1)</script></html>', '', '{"a":', 'ok'] as $notJson) {
+            $this->assertNull(\AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser($notJson), $notJson);
+        }
+        $this->assertSame('null', \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser('null'));
+        $latin1 = \AEHRC\PedigreeEditorExternalModule\fhir_response_for_browser("{\"display\":\"caf\xE9\"}");
+        $this->assertNotNull($latin1, 'a stray Latin-1 byte, as before');
+        $this->assertTrue(mb_check_encoding((string) $latin1, 'UTF-8'), 'but replaced, not passed on');
+    }
 }
