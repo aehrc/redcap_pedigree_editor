@@ -54,6 +54,15 @@ class FhirHttpClient
     /** Whether the latest request failed because PHP's CA bundle on this server couldn't be loaded. */
     private bool $lastCaBundleFailure = false;
 
+    /** Whether the latest certificate failure was on a server a redirect led to, not the configured one. */
+    private bool $lastTlsAfterRedirect = false;
+
+    /** Whether the latest request ran out of time. */
+    private bool $lastTimedOut = false;
+
+    /** The start of the latest refused response's body (an OAuth2 error, an OperationOutcome), else null. */
+    private ?string $lastErrorBody = null;
+
     /** The latest request's status, if the server refused it (400 or above), else null. */
     private ?int $lastHttpStatus = null;
 
@@ -195,6 +204,20 @@ class FhirHttpClient
     }
 
     /**
+     * The OAuth2 error in the latest refused response's body (RFC 6749 5.2), as ": error - description",
+     * or '' if there isn't one. From the remote server: the caller escapes it.
+     */
+    public function oauthError(): string
+    {
+        $body = $this->lastErrorBody !== null ? json_decode($this->lastErrorBody, true) : null;
+        if (!is_array($body) || !isset($body['error']) || !is_string($body['error'])) {
+            return '';
+        }
+        $description = isset($body['error_description']) && is_string($body['error_description']) ? ' - ' . $body['error_description'] : '';
+        return ': ' . substr($body['error'] . $description, 0, 300);
+    }
+
+    /**
      * For a settings-check error: why the latest request failed and how to fix it (starting " - "),
      * if it was a redirect, a certificate or a refusal, else ''. $probeSuffix is the path the check
      * added to the configured URL (e.g. '/metadata'): it is taken off a redirect target, so the URL
@@ -206,15 +229,27 @@ class FhirHttpClient
             return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
                 . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
         }
+        if ($this->lastTlsAfterRedirect) {
+            return " - the server redirected the request, and the TLS certificate of the server it led to could not be"
+                . ' verified. Check where the redirects lead: if that server is the right one, enter its URL here and fix its'
+                . " certificate (a public certificate authority, or its certificate authority in PHP's CA bundle)";
+        }
         if ($this->lastTlsFailure) {
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . ' certificate authority, expired, or for another host name). Give the server a certificate from a public'
                 . " certificate authority, add its certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile),"
                 . ' or tick "' . self::SKIP_TLS_SETTING_NAME . '"';
         }
+        if ($this->lastHttpStatus === 407) {
+            return " - the proxy refused the request (HTTP 407): check the proxy settings in REDCap's Control Center";
+        }
         if ($this->lastHttpStatus !== null) {
             return ' - the server answered HTTP ' . $this->lastHttpStatus
-                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '');
+                . ($this->lastHttpStatus === 401 || $this->lastHttpStatus === 403 ? ' (check the authentication settings)' : '')
+                . self::forDialog($this->oauthError());
+        }
+        if ($this->lastTimedOut) {
+            return ' - no answer within ' . $this->timeout . ' seconds (the "Ontology Server request timeout")';
         }
         if ($this->lastRedirectIncomplete) {
             return " - the server's redirects could not be followed to the end (more than 10, to a URL that is not http"
@@ -316,6 +351,7 @@ class FhirHttpClient
         }
         if ($status >= 400) {
             $this->lastHttpStatus = $status;
+            $this->lastErrorBody = is_string($response) ? substr($response, 0, 2000) : null;
             error_log('PedigreeEditorExternalModule: ' . self::requestForLogging($fullUrl) . ' answered HTTP ' . $status);
             return false;
         }
@@ -324,6 +360,7 @@ class FhirHttpClient
         }
         if ($error === CURLE_OPERATION_TIMEDOUT) {
             // (the timeout is the whole request's: not spent again on the fallback)
+            $this->lastTimedOut = true;
             error_log('PedigreeEditorExternalModule: no answer from ' . self::requestForLogging($fullUrl) . ' within ' . $this->timeout . ' seconds');
             return false;
         }
@@ -337,6 +374,7 @@ class FhirHttpClient
         if (self::isCertificateError($error)) {
             // (the fallback checks the certificate too, so it would only fail again)
             $this->lastTlsFailure = true;
+            $this->lastTlsAfterRedirect = $this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0;
             error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
                 . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
             return false;
@@ -427,7 +465,10 @@ class FhirHttpClient
         $this->lastRedirectIncomplete = false;
         $this->lastTlsFailure = false;
         $this->lastCaBundleFailure = false;
+        $this->lastTlsAfterRedirect = false;
+        $this->lastTimedOut = false;
         $this->lastHttpStatus = null;
+        $this->lastErrorBody = null;
     }
 
     /** @param list<string> $responseHeaders */
@@ -449,7 +490,7 @@ class FhirHttpClient
         $resolved = (is_string($target) && $target !== '') ? self::resolveLocation($target, $fromUrl) : null;
         $this->lastRefusedRedirect = ($resolved !== null && $resolved !== '') ? self::urlForLogging($resolved) : '';
         error_log('PedigreeEditorExternalModule: not following a redirect from ' . self::requestForLogging($fromUrl)
-            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode($this->lastRefusedRedirect, JSON_UNESCAPED_SLASHES) : '(no Location)')
+            . ' to ' . ($this->lastRefusedRedirect !== '' ? json_encode(self::withoutQuery($this->lastRefusedRedirect), JSON_UNESCAPED_SLASHES) : '(no Location)')
             . ' - ' . $why);
     }
 

@@ -96,7 +96,9 @@ class PedigreeEditorExternalModule extends AbstractExternalModule {
                 $systemOntologyServer = substr($systemOntologyServer, 0, $strlen - 1);
             }
             $metadata = $http->get($systemOntologyServer . '/metadata', $metadataHeaders);
-            if ($metadata === false || $metadata === ''){
+            // (a 401/403 without the token that failed is the token error, already reported)
+            $refusedForNoToken = $errors !== '' && $authType === 'cc' && in_array($http->refusedWithStatus(), [401, 403], true);
+            if (($metadata === false || $metadata === '') && !$refusedForNoToken){
                 $metadataErrors .= "Failed to get metadata for fhir server at '" . FhirHttpClient::forDialog($systemOntologyServer) . "'/metadata"
                     . $http->requestFailureAdvice('/metadata') . "\n";
             }
@@ -1420,7 +1422,10 @@ EOD;
             // a false or unparseable response decodes to null, and array_key_exists(null)
             // is a fatal TypeError on PHP 8
             $responseJson = is_string($response) ? json_decode($response, true) : null;
-            if (!is_array($responseJson)) {
+            if ($response === false && $this->fhirHttp !== null && $this->fhirHttp->refusedWithStatus() !== null) {
+                error_log("Failed to negotiate auth token : " . FhirHttpClient::requestForLogging((string) $tokenEndpoint) . " answered HTTP "
+                    . $this->fhirHttp->refusedWithStatus() . $this->fhirHttp->oauthError());
+            } elseif (!is_array($responseJson)) {
                 error_log("Failed to negotiate auth token : no parseable response from " . FhirHttpClient::urlForLogging($tokenEndpoint));
             } elseif (array_key_exists('access_token', $responseJson)) {
                 // (it goes into an Authorization header: never one that could inject headers)

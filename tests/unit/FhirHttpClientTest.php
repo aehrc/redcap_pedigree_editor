@@ -671,4 +671,76 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame(4, substr_count($this->logged(), self::SERVER . '/ValueSet/$expand'));
         $this->assertStringNotContainsString('asthma', $this->logged());
     }
+
+    // --- review fixes, second round ---
+
+    public function testARefusedTokenRequestsOauthErrorIsKeptAndEscapedInTheAdvice(): void
+    {
+        FakeCurl::$response = '{"error":"invalid_client","error_description":"Client <b>authentication</b> failed"}';
+        FakeCurl::$httpCode = 401;
+        $client = new FhirHttpClient(10, false);
+
+        $this->assertFalse($client->post('https://auth.example.test/token', 'grant_type=client_credentials', 'application/x-www-form-urlencoded'));
+
+        $this->assertSame(': invalid_client - Client <b>authentication</b> failed', $client->oauthError());
+        $this->assertSame(' - the server answered HTTP 401 (check the authentication settings): invalid_client - Client &lt;b&gt;authentication&lt;/b&gt; failed',
+            $client->requestFailureAdvice());
+
+        FakeCurl::$response = '{"resourceType":"OperationOutcome"}';
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame('', $client->oauthError(), 'not an OAuth2 error');
+    }
+
+    public function testARedirectTargetsQueryIsNotLogged(): void
+    {
+        FakeCurl::$httpCode = 301;
+        FakeCurl::$redirectUrl = 'https://other.example.test/fhir/ValueSet/$expand?url=x&filter=asthma';
+
+        (new FhirHttpClient(10, false))->get(self::SERVER . '/ValueSet/$expand?url=x&filter=asthma');
+
+        $this->assertStringContainsString('"https://other.example.test/fhir/ValueSet/$expand"', $this->logged());
+        $this->assertStringNotContainsString('asthma', $this->logged());
+    }
+
+    public function testATimeoutIsNamedAndDoesNotOutliveItsRequest(): void
+    {
+        $client = new FhirHttpClient(7, false);
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = CURLE_OPERATION_TIMEDOUT;
+        $client->get(self::SERVER . '/metadata');
+        $this->assertStringStartsWith(' - no answer within 7 seconds', $client->requestFailureAdvice('/metadata'));
+
+        FakeCurl::$errno = 0;
+        FakeCurl::$response = '';
+        FakeCurl::$httpCode = 302;
+        FakeCurl::$redirectUrl = self::SERVER . '/metadata';
+        $client->get(self::SERVER . '/metadata');
+        $this->assertStringContainsString('redirected the request', $client->requestFailureAdvice('/metadata'));
+    }
+
+    public function testACertificateFailureAfterARedirectNamesTheRedirect(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        FakeCurl::$redirectCount = 1;
+        $client = new FhirHttpClient(10, true);
+
+        $client->get(self::SERVER . '/metadata');
+
+        $advice = $client->requestFailureAdvice('/metadata');
+        $this->assertStringContainsString('the TLS certificate of the server it led to could not be verified', $advice);
+        $this->assertStringNotContainsString(FhirHttpClient::SKIP_TLS_SETTING_NAME, $advice);
+    }
+
+    public function testAProxyRefusalNamesTheProxy(): void
+    {
+        FakeCurl::$httpCode = 407;
+        $client = new FhirHttpClient(10, false);
+
+        $client->get(self::SERVER . '/metadata');
+
+        $this->assertStringStartsWith(' - the proxy refused the request (HTTP 407)', $client->requestFailureAdvice('/metadata'));
+    }
 }
