@@ -481,9 +481,9 @@ class FhirHttpClient
         if ($this->usesProxy($fullUrl)) {
             curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
-        } elseif ($this->proxyHostname() === '') {
-            // (no proxy in REDCap: an empty one, as core's http_get() always set, so libcurl doesn't
-            // take one from the http_proxy/https_proxy environment variables instead)
+        } else {
+            // (REDCap's rule says direct: an empty proxy, so libcurl doesn't take one from the
+            // http_proxy/https_proxy environment variables instead)
             curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
@@ -678,7 +678,7 @@ class FhirHttpClient
         $sslOptions = ['verify_peer' => !$this->skipTls, 'verify_peer_name' => !$this->skipTls];
         $started = microtime(true);
         [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions, $sslOptions);
-        if ($content === false && !$this->skipTls && self::isCertificateWarning($warnings)) {
+        if ($content === false && !$this->skipTls && (self::isCertificateWarning($warnings) || self::isCaFileWarning($warnings))) {
             // (as curl's: once more with REDCap's CA bundle - see withRedcapCaBundleRetry(); the
             // fallback never follows a redirect, so the failure was on the first connection)
             $bundle = $this->redcapCaBundle();
@@ -706,7 +706,12 @@ class FhirHttpClient
             return [false, $responseHeaders];
         }
         if ($content === false) {
-            if (self::isCertificateWarning($warnings)) {
+            if (self::isCaFileWarning($warnings)) {
+                // (this server's setup, not the remote certificate - as curl's errno 77)
+                $this->lastCaBundleFailure = true;
+                error_log('PedigreeEditorExternalModule: PHP\'s CA bundle could not be loaded for ' . self::requestForLogging($fullUrl)
+                    . ' - check curl.cainfo / openssl.cafile in php.ini' . $this->redcapBundleAdvice());
+            } elseif (self::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
                     . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
@@ -841,6 +846,23 @@ class FhirHttpClient
     public static function isCaBundleError(int $errno): bool
     {
         return $errno === 77;
+    }
+
+    /**
+     * Whether the stream wrapper's warnings say PHP's own CA file couldn't be loaded (openssl.cafile
+     * names a file that isn't there, or holds no certificates) - this server's setup, as curl's
+     * errno 77 is, not the remote certificate.
+     *
+     * @param array<int, string> $warnings
+     */
+    public static function isCaFileWarning(array $warnings): bool
+    {
+        foreach ($warnings as $warning) {
+            if (stripos($warning, 'failed loading cafile') !== false || stripos($warning, 'no valid certs found cafile') !== false) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

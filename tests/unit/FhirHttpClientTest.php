@@ -300,7 +300,7 @@ class FhirHttpClientTest extends TestCase
 
         FakeCurl::$sameHost = true;
         (new FhirHttpClient(10, false))->get(self::SERVER . '/metadata');
-        $this->assertArrayNotHasKey(CURLOPT_PROXY, FakeCurl::last());
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY], 'direct, not via a proxy from the environment');
     }
 
     // --- the fallback, which never follows ---
@@ -1191,7 +1191,7 @@ class FhirHttpClientTest extends TestCase
         $client->coreRule = static fn (string $url): bool => false;
 
         $client->get(self::SERVER . '/metadata');
-        $this->assertArrayNotHasKey(CURLOPT_PROXY, FakeCurl::last());
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY], 'direct, not via a proxy from the environment');
     }
 
     public function testNoProxyIsSetWhenNoneIsConfigured(): void
@@ -1276,5 +1276,40 @@ class FhirHttpClientTest extends TestCase
         $client->get(self::SERVER . '/metadata');
         $this->assertArrayNotHasKey('proxy', $client->streamRequests[0]['options'], 'the fallback');
         $this->assertArrayNotHasKey('request_fulluri', $client->streamRequests[0]['options']);
+    }
+
+    /** The warnings PHP 8.3's stream wrapper gives when openssl.cafile names a missing file. */
+    private const CA_FILE_WARNINGS = [
+        "failed loading cafile stream: `/etc/ssl/missing.pem'",
+        'file_get_contents(): Failed to enable crypto',
+    ];
+
+    public function testTheFallbackRetriesWithRedcapsBundleWhenPhpsCaFileCantBeLoaded(): void
+    {
+        $client = $this->seamed();
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CA_FILE_WARNINGS], ['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $this->assertSame('{}', $client->get(self::SERVER . '/metadata'));
+        $this->assertSame(self::BUNDLE, $client->streamRequests[1]['ssl']['cafile']);
+    }
+
+    public function testAFallbackCaFileFailureIsReportedAsThisServersSetup(): void
+    {
+        $client = $this->seamed(10, false, false, null);
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CA_FILE_WARNINGS]];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertCount(1, $client->streamRequests);
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $client->requestFailureAdvice('/metadata'));
+        $this->assertTrue($client->failureNeedsAdmin());
+    }
+
+    public function testIsCaFileWarning(): void
+    {
+        $this->assertTrue(FhirHttpClient::isCaFileWarning(self::CA_FILE_WARNINGS));
+        $this->assertTrue(FhirHttpClient::isCaFileWarning(["no valid certs found cafile stream: `/etc/ssl/empty.pem'"]));
+        $this->assertFalse(FhirHttpClient::isCaFileWarning(self::CERTIFICATE_WARNINGS));
     }
 }
