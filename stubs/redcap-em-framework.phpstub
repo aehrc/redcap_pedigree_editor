@@ -56,4 +56,15 @@ namespace {
 
     /** @psalm-taint-sink ssrf $url */
     function http_post($url, $params = [], $content_type = '', $headers = null) {}
+
+    function sameHostUrl($url) {}
+
+    /** REDCap 17.6+ only: the module checks function_exists() before calling it. */
+    function shouldUseProxy($url): bool {}
+
+    class System
+    {
+        /** @return array<string, mixed> */
+        public static function getConfigVals() {}
+    }
 }

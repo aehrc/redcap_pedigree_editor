@@ -22,6 +22,12 @@ namespace AEHRC\PedigreeEditorExternalModule;
  *   class's own file_get_contents, which never follows a redirect (core's follows, and the stream
  *   wrapper would send the Authorization header to wherever one points).
  * - A POST's headers are built once (core's second CURLOPT_HTTPHEADER call drops its Content-Type).
+ * - A certificate the web server's CA store can't verify (or a store that can't be loaded) is
+ *   checked once more against REDCap's own CA bundle, when the Control Center "CA certificates"
+ *   setting says to use it - as core's own FHIR client does, but after the server's store, not
+ *   instead of it. See withRedcapCaBundleRetry().
+ * - The proxy is used when core's shouldUseProxy() says so (REDCap 17.6+), else as core's
+ *   http_get() always did.
  * If core's own curl handling changes, this copy doesn't follow it.
  *
  * curl_*(), sameHostUrl() and the PROXY_* constants are used unqualified so unit tests can stand in
@@ -59,6 +65,15 @@ class FhirHttpClient
 
     /** Whether the latest certificate failure was on a server a redirect led to, not the configured one. */
     private bool $lastTlsAfterRedirect = false;
+
+    /** Whether the latest request was sent again with REDCap's CA bundle after the server's own store failed it. */
+    private bool $lastRedcapBundleTried = false;
+
+    /** Below this many seconds left, a retry with REDCap's CA bundle isn't worth sending. */
+    public const MIN_BUNDLE_RETRY_SECONDS = 0.1;
+
+    /** Session key: hosts whose certificate REDCap's CA bundle verified, already logged this session. */
+    private const REDCAP_BUNDLE_SESSION_KEY = 'PEDIGREE_REDCAP_CA_BUNDLE_USED';
 
     /** Whether the latest request ran out of time. */
     private bool $lastTimedOut = false;
@@ -302,7 +317,7 @@ class FhirHttpClient
         }
         if ($this->lastCaBundleFailure) {
             return " - PHP's CA bundle on the REDCap server could not be loaded, so no certificate can be checked. Point"
-                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists';
+                . ' curl.cainfo and openssl.cafile in php.ini at a CA bundle that exists' . $this->redcapBundleAdvice();
         }
         if ($this->lastTlsAfterRedirect) {
             return " - the server redirected the request, and the TLS certificate of the server it led to could not be"
@@ -313,7 +328,7 @@ class FhirHttpClient
             return " - the server's TLS certificate could not be verified (it may be self-signed, from an internal"
                 . ' certificate authority, expired, or for another host name). Give the server a certificate from a public'
                 . " certificate authority, add its certificate authority to PHP's CA bundle (curl.cainfo / openssl.cafile),"
-                . ' or tick "' . self::SKIP_TLS_SETTING_NAME . '"';
+                . ' or tick "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice();
         }
         if ($this->lastHttpStatus === 407) {
             return " - the proxy refused the request (HTTP 407): check the proxy settings in REDCap's Control Center";
@@ -362,56 +377,8 @@ class FhirHttpClient
         if (!$this->curlAvailable()) {
             return null;
         }
-        $isPost = $paramString !== null;
-        $curl = curl_init();
-        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, $this->followRedirects);
-        if ($this->followRedirects) {
-            curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
-            // (http and https only - not ftp and the like, which libcurl would otherwise follow too)
-            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
-            } else {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            }
-            if ($isPost) {
-                // (a POST stays a POST, body and all, on a 301 or 302, as browsers don't but a token request
-                // needs; on a 303 libcurl makes it a GET, as HTTP says; 307 and 308 keep it anyway)
-                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302);
-            }
-        }
-        curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, !$this->skipTls);
-        curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, $this->skipTls ? 0 : 2);
-        curl_setopt($curl, CURLOPT_VERBOSE, 0);
-        curl_setopt($curl, CURLOPT_URL, $fullUrl);
-        curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
-        if ($isPost) {
-            // (CURLOPT_POST, not a custom POST method, so libcurl can make a 303 a GET)
-            curl_setopt($curl, CURLOPT_POST, true);
-            curl_setopt($curl, CURLOPT_POSTFIELDS, $paramString);
-        } else {
-            curl_setopt($curl, CURLOPT_HTTPGET, true);
-        }
-        if (!sameHostUrl($fullUrl)) {
-            curl_setopt($curl, CURLOPT_PROXY, PROXY_HOSTNAME);
-            curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
-        }
-        curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
-        if (is_numeric($this->timeout)) {
-            curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, $this->timeout);
-            curl_setopt($curl, CURLOPT_TIMEOUT, $this->timeout);
-        }
-        $finalHeaders = ($isPost && $contentType && $contentType !== 'application/x-www-form-urlencoded')
-            ? ["Content-Type: $contentType", 'Content-Length: ' . strlen($paramString)]
-            : [];
-        $finalHeaders = array_merge($finalHeaders, $headers);
-        if (!empty($finalHeaders)) {
-            curl_setopt($curl, CURLOPT_HTTPHEADER, $finalHeaders);
-        }
-        $response = curl_exec($curl);
-        $info = curl_getinfo($curl);
-        // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
-        $connectCode = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
-        $error = curl_errno($curl);
+        [$response, $info, $connectCode, $error] = $this->withRedcapCaBundleRetry($fullUrl,
+            fn (?string $caFile, float $timeLeft): array => $this->curlAttempt($fullUrl, $headers, $paramString, $contentType, $caFile, $timeLeft));
 
         $status = is_array($info) && isset($info['http_code']) ? (int) $info['http_code'] : 0;
         if (self::isRedirectStatus($status)) {
@@ -452,7 +419,7 @@ class FhirHttpClient
             // (this server's own setup, not the remote certificate: the fallback would use the same bundle)
             $this->lastCaBundleFailure = true;
             error_log('PedigreeEditorExternalModule: PHP\'s CA bundle could not be loaded for ' . self::requestForLogging($fullUrl)
-                . ' - check curl.cainfo / openssl.cafile in php.ini');
+                . ' - check curl.cainfo / openssl.cafile in php.ini' . $this->redcapBundleAdvice());
             return false;
         }
         if (self::isCertificateError($error)) {
@@ -460,7 +427,7 @@ class FhirHttpClient
             $this->lastTlsFailure = true;
             $this->lastTlsAfterRedirect = $this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0;
             error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
-                . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
+                . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
             return false;
         }
         if ($this->followRedirects && (int) ($info['redirect_count'] ?? 0) > 0) {
@@ -471,6 +438,203 @@ class FhirHttpClient
             return false;
         }
         return null;
+    }
+
+    /**
+     * One curl request for curlRequest(): with $caFile (REDCap's CA bundle) on a retry, limited to
+     * $timeLeft seconds.
+     *
+     * @param list<string> $headers
+     * @return array{0: mixed, 1: mixed, 2: int, 3: int} curl_exec()'s answer, curl_getinfo(), the CONNECT code, curl_errno()
+     */
+    private function curlAttempt(string $fullUrl, array $headers, ?string $paramString, ?string $contentType, ?string $caFile, float $timeLeft): array
+    {
+        $isPost = $paramString !== null;
+        $curl = curl_init();
+        curl_setopt($curl, CURLOPT_FOLLOWLOCATION, $this->followRedirects);
+        if ($this->followRedirects) {
+            curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
+            // (http and https only - not ftp and the like, which libcurl would otherwise follow too)
+            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
+            } else {
+                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+            }
+            if ($isPost) {
+                // (a POST stays a POST, body and all, on a 301 or 302, as browsers don't but a token request
+                // needs; on a 303 libcurl makes it a GET, as HTTP says; 307 and 308 keep it anyway)
+                curl_setopt($curl, CURLOPT_POSTREDIR, CURL_REDIR_POST_301 | CURL_REDIR_POST_302);
+            }
+        }
+        curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, !$this->skipTls);
+        curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, $this->skipTls ? 0 : 2);
+        curl_setopt($curl, CURLOPT_VERBOSE, 0);
+        curl_setopt($curl, CURLOPT_URL, $fullUrl);
+        curl_setopt($curl, CURLOPT_RETURNTRANSFER, true);
+        if ($isPost) {
+            // (CURLOPT_POST, not a custom POST method, so libcurl can make a 303 a GET)
+            curl_setopt($curl, CURLOPT_POST, true);
+            curl_setopt($curl, CURLOPT_POSTFIELDS, $paramString);
+        } else {
+            curl_setopt($curl, CURLOPT_HTTPGET, true);
+        }
+        if ($this->usesProxy($fullUrl)) {
+            curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
+            curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
+        }
+        curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
+        if (is_numeric($this->timeout)) {
+            curl_setopt($curl, CURLOPT_CONNECTTIMEOUT, $this->timeout);
+            curl_setopt($curl, CURLOPT_TIMEOUT, $this->timeout);
+        }
+        if ($caFile !== null) {
+            // (a retry: REDCap's CA bundle, and only the time the first attempt left - the _MS options
+            // replace the two above)
+            curl_setopt($curl, CURLOPT_CAINFO, $caFile);
+            if (is_finite($timeLeft)) {
+                $ms = max(1, (int) ceil($timeLeft * 1000));
+                curl_setopt($curl, CURLOPT_CONNECTTIMEOUT_MS, $ms);
+                curl_setopt($curl, CURLOPT_TIMEOUT_MS, $ms);
+            }
+        }
+        $finalHeaders = ($isPost && $contentType && $contentType !== 'application/x-www-form-urlencoded')
+            ? ["Content-Type: $contentType", 'Content-Length: ' . strlen($paramString)]
+            : [];
+        $finalHeaders = array_merge($finalHeaders, $headers);
+        if (!empty($finalHeaders)) {
+            curl_setopt($curl, CURLOPT_HTTPHEADER, $finalHeaders);
+        }
+        $response = curl_exec($curl);
+        $info = curl_getinfo($curl);
+        // (a proxy's answer to an https CONNECT isn't the http_code, which stays 0)
+        $connectCode = (int) curl_getinfo($curl, CURLINFO_HTTP_CONNECTCODE);
+        return [$response, $info, $connectCode, (int) curl_errno($curl)];
+    }
+
+    /**
+     * Runs $attempt (one curl request) and, when the web server's CA store couldn't verify the
+     * certificate or couldn't be loaded, once more with REDCap's CA bundle - see
+     * bundleRetryTimeLeft() for when. The store is tried first so an Ontology Server whose internal
+     * CA was added to it keeps working; REDCap's bundle is what core's own FHIR client trusts when
+     * the Control Center "CA certificates" setting says so.
+     *
+     * @param callable(?string, float): array{0: mixed, 1: mixed, 2: int, 3: int} $attempt
+     * @return array{0: mixed, 1: mixed, 2: int, 3: int}
+     */
+    private function withRedcapCaBundleRetry(string $fullUrl, callable $attempt): array
+    {
+        $first = $attempt(null, INF);
+        [, $info, , $error] = $first;
+        if ($this->skipTls || (!self::isCertificateError($error) && !self::isCaBundleError($error))) {
+            return $first;
+        }
+        $bundle = $this->redcapCaBundle();
+        $timeLeft = self::bundleRetryTimeLeft($bundle !== null,
+            is_array($info) ? (int) ($info['redirect_count'] ?? 0) : 0, $this->timeout,
+            is_array($info) ? (float) ($info['total_time'] ?? 0) : 0.0);
+        if ($bundle === null || $timeLeft === null) {
+            return $first;
+        }
+        $this->lastRedcapBundleTried = true;
+        $second = $attempt($bundle, $timeLeft);
+        if ($second[3] === 0) {
+            $this->noteRedcapBundleUsed($fullUrl);
+        }
+        return $second;
+    }
+
+    /**
+     * Whether a request whose certificate check failed may be sent once more with REDCap's CA
+     * bundle, and how long that retry may take: null for no retry, INF when there's no timeout, else
+     * the seconds left of $timeout after $elapsed.
+     *
+     * Only when REDCap's bundle is to be used ($haveBundle: core's "CA certificates" setting is on,
+     * the skip setting isn't ticked, the file is there) and the failure came on the first connection
+     * ($redirectCount 0). A certificate failure there is in the TLS handshake, before any of the
+     * request is sent, so the retry never sends a request twice; after a followed redirect the
+     * earlier server already had it.
+     *
+     * @param mixed $timeout seconds
+     */
+    public static function bundleRetryTimeLeft(bool $haveBundle, int $redirectCount, $timeout, float $elapsed): ?float
+    {
+        if (!$haveBundle || $redirectCount > 0) {
+            return null;
+        }
+        if (!is_numeric($timeout) || (float) $timeout <= 0) {
+            return INF;
+        }
+        $left = (float) $timeout - $elapsed;
+        return $left >= self::MIN_BUNDLE_RETRY_SECONDS ? $left : null;
+    }
+
+    /**
+     * REDCap's own CA bundle, if REDCap's Control Center "CA certificates" setting
+     * (override_system_bundle_ca) says to use it and the file is there; else null. (A seam for tests.)
+     */
+    protected function redcapCaBundle(): ?string
+    {
+        if (!class_exists('\\System') || !method_exists('\\System', 'getConfigVals') || !defined('APP_PATH_DOCROOT')) {
+            return null;
+        }
+        $config = \System::getConfigVals();
+        if (!is_array($config) || (string) ($config['override_system_bundle_ca'] ?? '0') !== '1') {
+            return null;
+        }
+        $path = APP_PATH_DOCROOT . 'Resources/misc/cacert.pem';
+        return is_readable($path) ? $path : null;
+    }
+
+    /**
+     * Logs, once a session for each host, that a certificate was verified only with REDCap's CA
+     * bundle: the editor sends many lookups, and each would say the same.
+     */
+    private function noteRedcapBundleUsed(string $fullUrl): void
+    {
+        $host = strtolower((string) parse_url($fullUrl, PHP_URL_HOST));
+        if (isset($_SESSION) && is_array($_SESSION)) {
+            if (!empty($_SESSION[self::REDCAP_BUNDLE_SESSION_KEY][$host])) {
+                return;
+            }
+            $_SESSION[self::REDCAP_BUNDLE_SESSION_KEY][$host] = true;
+        }
+        error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+            . " was verified with REDCap's CA bundle (Control Center, CA certificates): the web server's own CA store"
+            . ' could not verify it');
+    }
+
+    /** The settings check's note, when REDCap's CA bundle was tried as well and failed too. */
+    private function redcapBundleAdvice(): string
+    {
+        return $this->lastRedcapBundleTried
+            ? ". REDCap's CA bundle (Control Center, CA certificates) was tried as well"
+            : '';
+    }
+
+    /**
+     * Whether a request goes through REDCap's proxy: core's own rule (shouldUseProxy(), REDCap
+     * 17.6+, which honours "Use the configured proxy for same-host requests?") where there is one,
+     * else the rule core's http_get() used before it: a proxy is set and the host isn't REDCap's.
+     */
+    private function usesProxy(string $fullUrl): bool
+    {
+        $coreRule = $this->coreProxyRule();
+        if ($coreRule !== null) {
+            return (bool) $coreRule($fullUrl);
+        }
+        return !sameHostUrl($fullUrl) && $this->proxyHostname() !== '';
+    }
+
+    /** Core's shouldUseProxy(), if this REDCap has it. (A seam for tests.) */
+    protected function coreProxyRule(): ?callable
+    {
+        return function_exists('shouldUseProxy') ? 'shouldUseProxy' : null;
+    }
+
+    /** REDCap's proxy (PROXY_HOSTNAME), '' when none. (A seam for tests.) */
+    protected function proxyHostname(): string
+    {
+        return (string) PROXY_HOSTNAME;
     }
 
     /** Whether PHP's curl extension is there. (A seam for tests.) */
@@ -494,8 +658,8 @@ class FhirHttpClient
         }
         $httpOptions['timeout'] = $this->timeout;
         $httpOptions['follow_location'] = 0;
-        if (!sameHostUrl($fullUrl) && PROXY_HOSTNAME != '') {
-            $httpOptions['proxy'] = str_replace(['http://', 'https://'], ['tcp://', 'tcp://'], PROXY_HOSTNAME);
+        if ($this->usesProxy($fullUrl)) {
+            $httpOptions['proxy'] = str_replace(['http://', 'https://'], ['tcp://', 'tcp://'], $this->proxyHostname());
             $httpOptions['request_fulluri'] = true;
             if (PROXY_USERNAME_PASSWORD != '') {
                 $httpOptions['header'] = ($httpOptions['header'] ?? '')
@@ -504,8 +668,26 @@ class FhirHttpClient
         }
         // (ignore_errors: a refusal's body comes back too, for its OAuth2 error)
         $httpOptions['ignore_errors'] = true;
-        [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions,
-            ['verify_peer' => !$this->skipTls, 'verify_peer_name' => !$this->skipTls]);
+        $sslOptions = ['verify_peer' => !$this->skipTls, 'verify_peer_name' => !$this->skipTls];
+        $started = microtime(true);
+        [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions, $sslOptions);
+        if ($content === false && !$this->skipTls && self::isCertificateWarning($warnings)) {
+            // (as curl's: once more with REDCap's CA bundle - see withRedcapCaBundleRetry(); the
+            // fallback never follows a redirect, so the failure was on the first connection)
+            $bundle = $this->redcapCaBundle();
+            $timeLeft = self::bundleRetryTimeLeft($bundle !== null, 0, $this->timeout, microtime(true) - $started);
+            if ($bundle !== null && $timeLeft !== null) {
+                $this->lastRedcapBundleTried = true;
+                $sslOptions['cafile'] = $bundle;
+                if (is_finite($timeLeft)) {
+                    $httpOptions['timeout'] = $timeLeft;
+                }
+                [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions, $sslOptions);
+                if ($content !== false || $responseHeaders !== []) {
+                    $this->noteRedcapBundleUsed($fullUrl);
+                }
+            }
+        }
         $status = self::responseStatus($responseHeaders);
         if ($status !== null && $status >= 400) {
             $this->lastHttpStatus = $status;
@@ -517,7 +699,7 @@ class FhirHttpClient
             if (self::isCertificateWarning($warnings)) {
                 $this->lastTlsFailure = true;
                 error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
-                    . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"');
+                    . ' could not be verified - see "' . self::SKIP_TLS_SETTING_NAME . '"' . $this->redcapBundleAdvice());
             }
         }
         return [$content, $responseHeaders];
@@ -556,6 +738,7 @@ class FhirHttpClient
         $this->lastTlsFailure = false;
         $this->lastCaBundleFailure = false;
         $this->lastTlsAfterRedirect = false;
+        $this->lastRedcapBundleTried = false;
         $this->lastTimedOut = false;
         $this->lastHttpStatus = null;
         $this->lastErrorBody = null;

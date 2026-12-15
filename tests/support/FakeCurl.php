@@ -35,12 +35,16 @@ namespace AEHRC\PedigreeEditorExternalModule {
         public static int $connectCode = 0;
 
         /**
-         * Answers for the next requests, in order, each [body, http_code]: a request takes the
-         * first, and the static $response/$httpCode report it. Empty = always $response/$httpCode.
+         * Answers for the next requests, in order, each [body, http_code] or [body, http_code, errno]:
+         * a request takes the first, and the static $response/$httpCode (and $errno, when given)
+         * report it. Empty = always $response/$httpCode.
          *
-         * @var list<array{0: string|false, 1: int}>
+         * @var list<array{0: string|false, 1: int, 2?: int}>
          */
         public static array $queue = [];
+
+        /** curl_getinfo()'s total_time: seconds the request took, for the CA bundle retry's time left. */
+        public static float $totalTime = 0.0;
 
         public static function reset(): void
         {
@@ -53,6 +57,7 @@ namespace AEHRC\PedigreeEditorExternalModule {
             self::$sameHost = false;
             self::$connectCode = 0;
             self::$queue = [];
+            self::$totalTime = 0.0;
         }
 
         /** @return array<int, mixed> the latest request's options */
@@ -90,7 +95,11 @@ namespace AEHRC\PedigreeEditorExternalModule {
     {
         FakeCurl::$requests[] = $handle->options;
         if (FakeCurl::$queue !== []) {
-            [FakeCurl::$response, FakeCurl::$httpCode] = array_shift(FakeCurl::$queue);
+            $answer = array_shift(FakeCurl::$queue);
+            [FakeCurl::$response, FakeCurl::$httpCode] = $answer;
+            if (isset($answer[2])) {
+                FakeCurl::$errno = $answer[2];
+            }
         }
         return FakeCurl::$response;
     }
@@ -108,7 +117,8 @@ namespace AEHRC\PedigreeEditorExternalModule {
         if ($option === CURLINFO_HTTP_CONNECTCODE) {
             return FakeCurl::$connectCode;
         }
-        return ['http_code' => FakeCurl::$httpCode, 'redirect_url' => FakeCurl::$redirectUrl, 'redirect_count' => FakeCurl::$redirectCount];
+        return ['http_code' => FakeCurl::$httpCode, 'redirect_url' => FakeCurl::$redirectUrl, 'redirect_count' => FakeCurl::$redirectCount,
+            'total_time' => FakeCurl::$totalTime];
     }
 
     /** @psalm-suppress UnusedParam */
