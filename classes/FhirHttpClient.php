@@ -481,6 +481,10 @@ class FhirHttpClient
         if ($this->usesProxy($fullUrl)) {
             curl_setopt($curl, CURLOPT_PROXY, $this->proxyHostname());
             curl_setopt($curl, CURLOPT_PROXYUSERPWD, PROXY_USERNAME_PASSWORD);
+        } elseif ($this->proxyHostname() === '') {
+            // (no proxy in REDCap: an empty one, as core's http_get() always set, so libcurl doesn't
+            // take one from the http_proxy/https_proxy environment variables instead)
+            curl_setopt($curl, CURLOPT_PROXY, '');
         }
         curl_setopt($curl, CURLOPT_FRESH_CONNECT, 1);
         if (is_numeric($this->timeout)) {
@@ -537,9 +541,12 @@ class FhirHttpClient
         }
         $this->lastRedcapBundleTried = true;
         $second = $attempt($bundle, $timeLeft);
-        if ($second[3] === 0) {
-            $this->noteRedcapBundleUsed($fullUrl);
+        if ($second[3] !== 0) {
+            // (failed again: the first attempt's failure is the one to report - the retry's may be a
+            // timeout in what little time was left - and it isn't sent on to the fallback)
+            return $first;
         }
+        $this->noteRedcapBundleUsed($fullUrl);
         return $second;
     }
 
@@ -598,7 +605,7 @@ class FhirHttpClient
             }
             $_SESSION[self::REDCAP_BUNDLE_SESSION_KEY][$host] = true;
         }
-        error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::urlForLogging($fullUrl)
+        error_log('PedigreeEditorExternalModule: the TLS certificate of ' . self::requestForLogging($fullUrl)
             . " was verified with REDCap's CA bundle (Control Center, CA certificates): the web server's own CA store"
             . ' could not verify it');
     }
@@ -620,7 +627,7 @@ class FhirHttpClient
     {
         $coreRule = $this->coreProxyRule();
         if ($coreRule !== null) {
-            return (bool) $coreRule($fullUrl);
+            return $this->proxyHostname() !== '' && (bool) $coreRule($fullUrl);
         }
         return !sameHostUrl($fullUrl) && $this->proxyHostname() !== '';
     }
@@ -682,8 +689,11 @@ class FhirHttpClient
                 if (is_finite($timeLeft)) {
                     $httpOptions['timeout'] = $timeLeft;
                 }
-                [$content, $responseHeaders, $warnings] = $this->streamRequest($fullUrl, $httpOptions, $sslOptions);
-                if ($content !== false || $responseHeaders !== []) {
+                $retry = $this->streamRequest($fullUrl, $httpOptions, $sslOptions);
+                // (failed again without an answer: the first attempt's certificate failure is the one
+                // to report)
+                if ($retry[0] !== false || $retry[1] !== []) {
+                    [$content, $responseHeaders, $warnings] = $retry;
                     $this->noteRedcapBundleUsed($fullUrl);
                 }
             }
