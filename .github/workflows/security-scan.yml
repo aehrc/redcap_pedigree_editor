@@ -60,3 +60,19 @@ jobs:
           count=$(jq '[.runs[].results[]] | length' psalm-taint.sarif)
           echo "$count finding(s) the gate is for"
           test "$count" -eq 0
+
+  # What can run of REDCap's own External Module scan (ExternalModules/bin/scan.php, run by the
+  # REDCap Repo on every submission) without REDCap: PHPCompatibility at config.json's
+  # php-version-min, and its bans on @psalm-taint-escape and on a module class constructor -
+  # all on exactly what the release zip ships. The full scan is still run locally before a Repo
+  # submission (see the workspace CLAUDE.md).
+  repo-scan-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          tools: composer
+      - run: composer install --no-interaction --no-progress
+      - run: .github/scripts/repo-scan-checks.sh

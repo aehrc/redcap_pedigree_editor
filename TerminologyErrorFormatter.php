@@ -1,5 +1,7 @@
 <?php
 
+namespace AEHRC\PedigreeEditorExternalModule;
+
 /**
  * Builds the human-readable error message shown to browser (Accept: text/html)
  * clients ahead of the JSON OperationOutcome. $error/$error_description can

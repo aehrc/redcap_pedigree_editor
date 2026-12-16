@@ -39,7 +39,10 @@ class RedcapInstrumentRowsResponse
      */
     public static function forImport(array $read, string $record, int $instance, bool $requireRow): array
     {
-        $ref = RedcapInstrumentReference::encode($read['record'] ?? $record, $instance);
+        // Under the record name as stored, which the read gives if it found the record. Without it
+        // there's no row to find, so the record asked for is never encoded: a ref is never built
+        // from request input.
+        $ref = isset($read['record']) ? RedcapInstrumentReference::encode($read['record'], $instance) : null;
         // The editor puts the message mid-sentence ("Couldn't refresh this person from REDCap: ..."),
         // so it's a lower-case fragment without a full stop.
         switch ($read['status']) {
@@ -50,7 +53,7 @@ class RedcapInstrumentRowsResponse
             case self::READ_FAILED:
                 return self::error(500, 'Server Error', 'the read failed - the web server\'s error log has the reason', true);
             case self::OK:
-                if (array_key_exists($ref, $read['rows'])) {
+                if ($ref !== null && array_key_exists($ref, $read['rows'])) {
                     return self::answer($read['rows'][$ref]);
                 }
                 break;

@@ -247,11 +247,7 @@ class FhirHttpClientTest extends TestCase
         $this->assertTrue($options[CURLOPT_FOLLOWLOCATION]);
         $this->assertSame(10, $options[CURLOPT_MAXREDIRS]);
         $this->assertArrayNotHasKey(CURLOPT_AUTOREFERER, $options, 'a redirect target is not told the URL, and search, it came from');
-        if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
-            $this->assertSame('http,https', $options[CURLOPT_REDIR_PROTOCOLS_STR]);
-        } else {
-            $this->assertSame(CURLPROTO_HTTP | CURLPROTO_HTTPS, $options[CURLOPT_REDIR_PROTOCOLS]);
-        }
+        $this->assertSame(CURLPROTO_HTTP | CURLPROTO_HTTPS, $options[CURLOPT_REDIR_PROTOCOLS], 'http and https only');
         $this->assertArrayNotHasKey(CURLOPT_POSTREDIR, $options, 'only a POST needs it');
     }
 
