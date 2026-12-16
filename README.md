@@ -11,6 +11,10 @@ The plugin also makes use of [pako](https://github.com/nodeca/pako) a javascript
 
 This module will not function in Internet Explorer.
 
+## Requirements
+
+- REDCap 15.0.9 or later (the first LTS with External Module framework version 16; on the standard track, 14.6.4)
+
 ## Installing the module
 
 To install first you need to retrieve the distribution. This can be found on the releases page [https://github.com/aehrc/redcap_pedigree_editor/releases](https://github.com/aehrc/redcap_pedigree_editor/releases) page or 
@@ -141,8 +145,9 @@ Once installed the module has a number of system-wide options:
  - *Skip TLS certificate checks for the Ontology Server and token endpoint* - Unticked (the default), the module checks
    the TLS certificate of both servers, and a request to one whose certificate can't be verified fails (saving the
    settings says so). Prefer a certificate from a public certificate authority, or adding your certificate authority to
-   PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible. See
-   [Upgrade Issues](#upgrade-issues).
+   PHP's CA bundle (`curl.cainfo` / `openssl.cafile`); tick this only if neither is possible. When the web server's
+   CA store can't verify a certificate, REDCap's own CA bundle is tried as well if the Control Center "CA certificates"
+   setting says to use it. See [Upgrade Issues](#upgrade-issues).
  - *Authentication Type* - The authentication to use when communicating with the FHIR server. This can be either `none`
       or `OAuth2 Client Credentials`. The client credentials flow uses a client id and secret to obtain an access token.
    - *OAuth2 token endpoint*  - The token endpoint used to obtain the access token. This is required for `Oauth2 Client Credentials` authentication type.
@@ -1149,6 +1154,20 @@ in the editor failing after the upgrade, with an error saying the certificate co
 settings says so too. The better fixes are a certificate from a public certificate authority, or adding your
 certificate authority to PHP's CA bundle (`curl.cainfo` and `openssl.cafile` in `php.ini`); tick the setting only if
 neither is possible.
+
+**Which CA certificates are trusted.** A certificate is checked against the web server's own CA store first (PHP's
+`curl.cainfo` / `openssl.cafile`, or the operating system's). If that store can't verify it, or can't be loaded, and
+REDCap's Control Center "CA certificates" setting says to use the bundle of CA certificates included in REDCap (the
+default), the request is sent once more checking against REDCap's bundle, the one REDCap's own FHIR/EHR features use.
+So an internal certificate authority keeps working when it is in the web server's store, and a server whose own store
+is missing or out of date can still check public certificates. The second try is made only when the first failed
+before the request was sent (not after a redirect), and only within the module's timeout. The PHP error log notes,
+once a session for each server, when only REDCap's bundle could verify a certificate.
+
+**Requests through REDCap's proxy.** Requests to the Ontology Server and token endpoint go through the proxy set in
+REDCap's Control Center as REDCap's own do. On REDCap 17.6 and later that includes "Use the configured proxy for
+same-host requests?": when it is Yes, an Ontology Server on the REDCap server's own host is reached through the proxy
+too. On earlier versions, as before, a request goes through the proxy unless its host is the REDCap server's own.
 
 **Refused requests and tokens.** Any status of 400 or above from the Ontology Server or token endpoint is now a failed
 request (before, only 404, 407 and 5xx were, so a 401 from `/metadata` passed the settings check, and a refused

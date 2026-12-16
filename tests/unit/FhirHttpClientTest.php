@@ -44,6 +44,48 @@ class FallbackFhirHttpClient extends FhirHttpClient
     }
 }
 
+/**
+ * A client whose REDCap-side inputs are set by the test: REDCap's CA bundle (null: the Control Center
+ * setting is off), core's shouldUseProxy() (null: this REDCap hasn't got one) and the proxy host.
+ * Fallback requests are answered from $streamResponses, in order, once $curl is false.
+ */
+class SeamedFhirHttpClient extends FallbackFhirHttpClient
+{
+    public ?string $bundle = null;
+
+    public ?\Closure $coreRule = null;
+
+    public ?string $proxyHost = null;
+
+    /** @var list<array{0: string|false, 1: list<string>, 2: list<string>}> */
+    public array $streamResponses = [];
+
+    #[\Override]
+    protected function redcapCaBundle(): ?string
+    {
+        return $this->bundle;
+    }
+
+    #[\Override]
+    protected function coreProxyRule(): ?callable
+    {
+        return $this->coreRule;
+    }
+
+    #[\Override]
+    protected function proxyHostname(): string
+    {
+        return $this->proxyHost ?? parent::proxyHostname();
+    }
+
+    #[\Override]
+    protected function streamRequest(string $fullUrl, array $httpOptions, array $sslOptions): array
+    {
+        $this->streamRequests[] = ['url' => $fullUrl, 'options' => $httpOptions, 'ssl' => $sslOptions];
+        return array_shift($this->streamResponses) ?? [false, [], []];
+    }
+}
+
 /** Whether the module follows redirects from the Ontology Server and token endpoint, and how it reports them. */
 class FhirHttpClientTest extends TestCase
 {
@@ -258,7 +300,7 @@ class FhirHttpClientTest extends TestCase
 
         FakeCurl::$sameHost = true;
         (new FhirHttpClient(10, false))->get(self::SERVER . '/metadata');
-        $this->assertArrayNotHasKey(CURLOPT_PROXY, FakeCurl::last());
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY], 'direct, not via a proxy from the environment');
     }
 
     // --- the fallback, which never follows ---
@@ -920,5 +962,379 @@ class FhirHttpClientTest extends TestCase
         $this->assertSame('http://localhost:8080?x=1', FakeCurl::last()[CURLOPT_URL], 'a port before a query');
         $client->get('https://ts.example.test/fhir/metadata');
         $this->assertSame('https://ts.example.test/fhir/metadata', FakeCurl::last()[CURLOPT_URL], 'a scheme is kept');
+    }
+
+    // --- REDCap's CA bundle and core's proxy rule ---
+
+    private const BUNDLE = '/var/www/redcap/redcap_v17.6.10/Resources/misc/cacert.pem';
+
+    /** The warnings PHP 8.3's stream wrapper gives for a certificate it can't verify. */
+    private const CERTIFICATE_WARNINGS = [
+        "file_get_contents(): SSL operation failed with code 1. OpenSSL Error messages:\nerror:0A000086:SSL routines::certificate verify failed",
+        'file_get_contents(): Failed to enable crypto',
+    ];
+
+    private function seamed($timeout = 10, bool $follow = false, bool $skipTls = false, ?string $bundle = self::BUNDLE): SeamedFhirHttpClient
+    {
+        $client = new SeamedFhirHttpClient($timeout, $follow, $skipTls);
+        $client->curl = true;
+        $client->bundle = $bundle;
+        return $client;
+    }
+
+    /** @return list<mixed> each curl request's CURLOPT_CAINFO (null: none) */
+    private static function caFilesSent(): array
+    {
+        return array_map(static fn (array $options) => $options[CURLOPT_CAINFO] ?? null, FakeCurl::$requests);
+    }
+
+    public function testACertificateTheServersStoreCantVerifyIsRetriedWithRedcapsBundle(): void
+    {
+        FakeCurl::$queue = [[false, 0, 60], ['{"resourceType":"CapabilityStatement"}', 200, 0]];
+        $client = $this->seamed();
+
+        $this->assertSame('{"resourceType":"CapabilityStatement"}', $client->get(self::SERVER . '/metadata'));
+
+        $this->assertSame([null, self::BUNDLE], self::caFilesSent());
+        $this->assertTrue(FakeCurl::last()[CURLOPT_SSL_VERIFYPEER]);
+        $this->assertSame(2, FakeCurl::last()[CURLOPT_SSL_VERIFYHOST]);
+        $this->assertFalse($client->failedOnCertificate());
+        $this->assertStringContainsString("was verified with REDCap's CA bundle", $this->logged());
+    }
+
+    public function testAStoreThatCantBeLoadedIsRetriedWithRedcapsBundle(): void
+    {
+        FakeCurl::$queue = [[false, 0, 77], ['{}', 200, 0]];
+
+        $this->assertSame('{}', $this->seamed()->post(self::SERVER . '/ValueSet/$expand', '{}', 'application/json'));
+        $this->assertSame([null, self::BUNDLE], self::caFilesSent());
+    }
+
+    public function testAnInternalCaInTheServersStoreIsNotRetried(): void
+    {
+        $this->seamed()->get(self::SERVER . '/metadata');
+        $this->assertSame([null], self::caFilesSent());
+    }
+
+    public function testNoRetryWhenRedcapsBundleSettingIsOffOrTheFileIsMissing(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        $client = $this->seamed(10, false, false, null);
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertCount(1, FakeCurl::$requests);
+        $this->assertStringNotContainsString("REDCap's CA bundle", $client->requestFailureAdvice('/metadata'));
+    }
+
+    public function testNoRetryWhenTheCheckIsSkipped(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+
+        $this->seamed(10, false, true)->get(self::SERVER . '/metadata');
+        $this->assertCount(1, FakeCurl::$requests);
+    }
+
+    public function testNoRetryAfterAFollowedRedirect(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        FakeCurl::$redirectCount = 1;
+
+        $this->seamed(10, true)->post('https://auth.example.test/token', ['grant_type' => 'client_credentials'], 'application/x-www-form-urlencoded');
+        $this->assertCount(1, FakeCurl::$requests, 'the first server already had the POST');
+    }
+
+    public function testATokenRequestIsSentOnceOnTheRetry(): void
+    {
+        FakeCurl::$queue = [[false, 0, 60], ['{"access_token":"t"}', 200, 0]];
+
+        $this->assertSame('{"access_token":"t"}', $this->seamed()->post('https://auth.example.test/token',
+            ['grant_type' => 'client_credentials'], 'application/x-www-form-urlencoded'));
+        $this->assertSame([null, self::BUNDLE], self::caFilesSent());
+    }
+
+    public function testALookupWithATokenRetryRetriesTheCertificateToo(): void
+    {
+        FakeCurl::$queue = [[false, 0, 60], ['{"resourceType":"Parameters"}', 200, 0]];
+
+        $result = $this->seamed()->getWithTokenRetry(self::SERVER . '/CodeSystem/$lookup', [], 'tok', true,
+            static fn () => 'never');
+
+        $this->assertSame('{"resourceType":"Parameters"}', $result);
+        $this->assertSame([null, self::BUNDLE], self::caFilesSent());
+        $this->assertSame(['tok', 'tok'], self::bearersSent(), 'the same token: a certificate is not a 401');
+    }
+
+    public function testTheRetryGetsOnlyTheTimeLeft(): void
+    {
+        FakeCurl::$queue = [[false, 0, 60], ['{}', 200, 0]];
+        FakeCurl::$totalTime = 2.5;
+
+        $this->seamed(10)->get(self::SERVER . '/metadata');
+
+        $this->assertSame(10, FakeCurl::$requests[0][CURLOPT_TIMEOUT]);
+        $this->assertArrayNotHasKey(CURLOPT_TIMEOUT_MS, FakeCurl::$requests[0]);
+        $this->assertSame(7500, FakeCurl::$requests[1][CURLOPT_TIMEOUT_MS]);
+        $this->assertSame(7500, FakeCurl::$requests[1][CURLOPT_CONNECTTIMEOUT_MS]);
+    }
+
+    public function testNoRetryWhenTheTimeIsUsedUp(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        FakeCurl::$totalTime = 4.95;
+
+        $this->seamed(5)->get(self::SERVER . '/metadata');
+        $this->assertCount(1, FakeCurl::$requests);
+    }
+
+    public function testBundleRetryTimeLeft(): void
+    {
+        $this->assertNull(FhirHttpClient::bundleRetryTimeLeft(false, 0, 10, 0.0), 'no bundle');
+        $this->assertNull(FhirHttpClient::bundleRetryTimeLeft(true, 1, 10, 0.0), 'after a redirect');
+        $this->assertSame(INF, FhirHttpClient::bundleRetryTimeLeft(true, 0, null, 3.0), 'no timeout');
+        $this->assertSame(6.0, FhirHttpClient::bundleRetryTimeLeft(true, 0, '10', 4.0));
+        $this->assertEqualsWithDelta(0.15, FhirHttpClient::bundleRetryTimeLeft(true, 0, 1, 0.85), 1e-9, 'just enough');
+        $this->assertNull(FhirHttpClient::bundleRetryTimeLeft(true, 0, 1, 0.95), 'not enough');
+    }
+
+    public function testWhenBothStoresFailTheAdviceSaysRedcapsBundleWasTried(): void
+    {
+        FakeCurl::$response = false;
+        FakeCurl::$httpCode = 0;
+        FakeCurl::$errno = 60;
+        $client = $this->seamed();
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, FakeCurl::$requests);
+        $this->assertSame([], $client->streamRequests, 'still not sent on the fallback');
+        $advice = $client->requestFailureAdvice('/metadata');
+        $this->assertStringStartsWith(" - the server's TLS certificate could not be verified", $advice);
+        $this->assertStringContainsString('"' . FhirHttpClient::SKIP_TLS_SETTING_NAME . '"', $advice);
+        $this->assertStringContainsString("REDCap's CA bundle (Control Center, CA certificates) was tried as well", $advice);
+        $this->assertTrue($client->failedOnCertificate());
+    }
+
+    public function testTheFallbackRetriesWithRedcapsBundle(): void
+    {
+        $client = $this->seamed();
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS], ['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $this->assertSame('{}', $client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, $client->streamRequests);
+        $this->assertArrayNotHasKey('cafile', $client->streamRequests[0]['ssl']);
+        $this->assertSame(self::BUNDLE, $client->streamRequests[1]['ssl']['cafile']);
+        $this->assertTrue($client->streamRequests[1]['ssl']['verify_peer']);
+        $this->assertLessThanOrEqual(10.0, $client->streamRequests[1]['options']['timeout']);
+        $this->assertGreaterThan(9.0, $client->streamRequests[1]['options']['timeout']);
+    }
+
+    public function testTheFallbackDoesNotRetryWithoutRedcapsBundle(): void
+    {
+        $client = $this->seamed(10, false, false, null);
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS]];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertCount(1, $client->streamRequests);
+    }
+
+    public function testASuccessWithRedcapsBundleIsLoggedOncePerSessionPerHost(): void
+    {
+        $_SESSION = [];
+        try {
+            for ($i = 0; $i < 3; $i++) {
+                FakeCurl::$queue = [[false, 0, 60], ['{}', 200, 0]];
+                $this->seamed()->get(self::SERVER . '/metadata');
+            }
+            FakeCurl::$queue = [[false, 0, 60], ['{}', 200, 0]];
+            $this->seamed()->get('https://other.example.test/fhir/metadata');
+        } finally {
+            unset($_SESSION);
+        }
+
+        $this->assertSame(1, substr_count($this->logged(), self::SERVER . "/metadata was verified with REDCap's CA bundle"));
+        $this->assertSame(1, substr_count($this->logged(), "https://other.example.test/fhir/metadata was verified with REDCap's CA bundle"));
+    }
+
+    public function testCoresProxyRuleDecidesWhereItExists(): void
+    {
+        $asked = [];
+        $client = $this->seamed();
+        $client->coreRule = static function (string $url) use (&$asked): bool {
+            $asked[] = $url;
+            return true;
+        };
+        // (REDCap's own host: core's rule, with "proxy same host" on, still sends it via the proxy)
+        FakeCurl::$sameHost = true;
+
+        $client->get(self::SERVER . '/metadata');
+        $client->post(self::SERVER . '/ValueSet/$expand', '{}', 'application/json');
+
+        $this->assertSame(['http://proxy.example.test:3128', 'http://proxy.example.test:3128'],
+            array_map(static fn (array $options) => $options[CURLOPT_PROXY] ?? null, FakeCurl::$requests));
+        $this->assertSame([self::SERVER . '/metadata', self::SERVER . '/ValueSet/$expand'], $asked);
+    }
+
+    public function testCoresProxyRuleCanSendARequestDirect(): void
+    {
+        $client = $this->seamed();
+        $client->coreRule = static fn (string $url): bool => false;
+
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY], 'direct, not via a proxy from the environment');
+    }
+
+    public function testNoProxyIsSetWhenNoneIsConfigured(): void
+    {
+        $client = $this->seamed();
+        $client->proxyHost = '';
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY], 'curl: none, not one from the environment');
+
+        $client->curl = false;
+        $client->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []]];
+        $client->get(self::SERVER . '/metadata');
+        $this->assertArrayNotHasKey('proxy', $client->streamRequests[0]['options'], 'the fallback');
+    }
+
+    public function testTheFallbackFollowsCoresProxyRule(): void
+    {
+        $client = $this->seamed();
+        $client->curl = false;
+        $client->coreRule = static fn (string $url): bool => true;
+        FakeCurl::$sameHost = true;
+        $client->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $client->get(self::SERVER . '/metadata');
+
+        $options = $client->streamRequests[0]['options'];
+        $this->assertSame('tcp://proxy.example.test:3128', $options['proxy']);
+        $this->assertTrue($options['request_fulluri']);
+        $this->assertStringContainsString('Proxy-Authorization: Basic ' . base64_encode('proxyuser:proxypass'), $options['header']);
+    }
+
+    public function testAFailedRetryReportsTheFirstFailureAndIsNotSentOnTheFallback(): void
+    {
+        // (the server's store couldn't be loaded; the retry then ran out of the time left)
+        FakeCurl::$queue = [[false, 0, 77], [false, 0, CURLE_OPERATION_TIMEDOUT]];
+        $client = $this->seamed();
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, FakeCurl::$requests);
+        $this->assertSame([], $client->streamRequests, 'not sent on the fallback');
+        $this->assertFalse($client->timedOut());
+        $advice = $client->requestFailureAdvice('/metadata');
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $advice);
+        $this->assertStringContainsString("REDCap's CA bundle (Control Center, CA certificates) was tried as well", $advice);
+    }
+
+    public function testAFallbackRetryThatFailsAgainStillReportsTheCertificate(): void
+    {
+        $client = $this->seamed();
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CERTIFICATE_WARNINGS], [false, [], ['file_get_contents(): read timed out']]];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, $client->streamRequests);
+        $this->assertTrue($client->failedOnCertificate());
+        $this->assertStringContainsString('was tried as well', $client->requestFailureAdvice('/metadata'));
+    }
+
+    public function testTheBundleLogLineLeavesOutTheSearchAUserTyped(): void
+    {
+        FakeCurl::$queue = [[false, 0, 60], ['{}', 200, 0]];
+
+        $this->seamed()->get(self::SERVER . '/ValueSet/$expand?filter=private-search-text');
+
+        $this->assertStringContainsString("was verified with REDCap's CA bundle", $this->logged());
+        $this->assertStringNotContainsString('private-search-text', $this->logged());
+    }
+
+    public function testCoresProxyRuleNeedsAProxyToBeSet(): void
+    {
+        $client = $this->seamed();
+        $client->proxyHost = '';
+        $client->coreRule = static fn (string $url): bool => true;
+
+        $client->get(self::SERVER . '/metadata');
+        $this->assertSame('', FakeCurl::last()[CURLOPT_PROXY]);
+
+        $client->curl = false;
+        $client->streamResponses = [['{}', ['HTTP/1.1 200 OK'], []]];
+        $client->get(self::SERVER . '/metadata');
+        $this->assertArrayNotHasKey('proxy', $client->streamRequests[0]['options'], 'the fallback');
+        $this->assertArrayNotHasKey('request_fulluri', $client->streamRequests[0]['options']);
+    }
+
+    /** The warnings PHP 8.3's stream wrapper gives when openssl.cafile names a missing file. */
+    private const CA_FILE_WARNINGS = [
+        "failed loading cafile stream: `/etc/ssl/missing.pem'",
+        'file_get_contents(): Failed to enable crypto',
+    ];
+
+    public function testTheFallbackRetriesWithRedcapsBundleWhenPhpsCaFileCantBeLoaded(): void
+    {
+        $client = $this->seamed();
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CA_FILE_WARNINGS], ['{}', ['HTTP/1.1 200 OK'], []]];
+
+        $this->assertSame('{}', $client->get(self::SERVER . '/metadata'));
+        $this->assertSame(self::BUNDLE, $client->streamRequests[1]['ssl']['cafile']);
+    }
+
+    public function testAFallbackCaFileFailureIsReportedAsThisServersSetup(): void
+    {
+        $client = $this->seamed(10, false, false, null);
+        $client->curl = false;
+        $client->streamResponses = [[false, [], self::CA_FILE_WARNINGS]];
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+        $this->assertCount(1, $client->streamRequests);
+        $this->assertStringContainsString("PHP's CA bundle on the REDCap server could not be loaded", $client->requestFailureAdvice('/metadata'));
+        $this->assertTrue($client->failureNeedsAdmin());
+    }
+
+    public function testIsCaFileWarning(): void
+    {
+        $this->assertTrue(FhirHttpClient::isCaFileWarning(self::CA_FILE_WARNINGS));
+        $this->assertTrue(FhirHttpClient::isCaFileWarning(["no valid certs found cafile stream: `/etc/ssl/empty.pem'"]));
+        $this->assertFalse(FhirHttpClient::isCaFileWarning(self::CERTIFICATE_WARNINGS));
+    }
+
+    public function testARetryThatFindsTheCertificateUntrustedIsReportedWhenPhpsStoreCouldntBeLoaded(): void
+    {
+        FakeCurl::$queue = [[false, 0, 77], [false, 0, 60]];
+        $client = $this->seamed();
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertTrue($client->failedOnCertificate());
+        $this->assertStringNotContainsString("PHP's CA bundle on the REDCap server could not be loaded", $client->requestFailureAdvice('/metadata'));
+    }
+
+    public function testARetryThatGotPastTheCertificateIsWhatIsReported(): void
+    {
+        // (verified with REDCap's bundle, then redirected to a server whose certificate fails)
+        FakeCurl::$queue = [[false, 0, 60], [false, 0, 60, 1]];
+        $client = $this->seamed(10, true);
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, FakeCurl::$requests);
+        $this->assertSame([], $client->streamRequests, 'not sent on the fallback');
+        $this->assertTrue($client->failedOnCertificate());
+        $this->assertStringContainsString('redirect', $client->requestFailureAdvice('/metadata'));
     }
 }

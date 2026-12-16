@@ -517,6 +517,6 @@
   ],
   "compatibility": {
     "php-version-min": "8.0.0",
-    "redcap-version-min": "8.8.1"
+    "redcap-version-min": "15.0.9"
   }
 }
