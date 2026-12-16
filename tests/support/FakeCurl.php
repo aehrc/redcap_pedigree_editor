@@ -35,7 +35,7 @@ namespace AEHRC\PedigreeEditorExternalModule {
         public static int $connectCode = 0;
 
         /**
-         * Answers for the next requests, in order, each [body, http_code] or [body, http_code, errno]:
+         * Answers for the next requests, in order, each [body, http_code], [body, http_code, errno] or [body, http_code, errno, redirect_count]:
          * a request takes the first, and the static $response/$httpCode (and $errno, when given)
          * report it. Empty = always $response/$httpCode.
          *
@@ -100,6 +100,7 @@ namespace AEHRC\PedigreeEditorExternalModule {
             if (isset($answer[2])) {
                 FakeCurl::$errno = $answer[2];
             }
+            FakeCurl::$redirectCount = $answer[3] ?? 0;
         }
         return FakeCurl::$response;
     }

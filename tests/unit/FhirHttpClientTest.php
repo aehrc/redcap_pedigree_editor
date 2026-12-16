@@ -1312,4 +1312,29 @@ class FhirHttpClientTest extends TestCase
         $this->assertTrue(FhirHttpClient::isCaFileWarning(["no valid certs found cafile stream: `/etc/ssl/empty.pem'"]));
         $this->assertFalse(FhirHttpClient::isCaFileWarning(self::CERTIFICATE_WARNINGS));
     }
+
+    public function testARetryThatFindsTheCertificateUntrustedIsReportedWhenPhpsStoreCouldntBeLoaded(): void
+    {
+        FakeCurl::$queue = [[false, 0, 77], [false, 0, 60]];
+        $client = $this->seamed();
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertTrue($client->failedOnCertificate());
+        $this->assertStringNotContainsString("PHP's CA bundle on the REDCap server could not be loaded", $client->requestFailureAdvice('/metadata'));
+    }
+
+    public function testARetryThatGotPastTheCertificateIsWhatIsReported(): void
+    {
+        // (verified with REDCap's bundle, then redirected to a server whose certificate fails)
+        FakeCurl::$queue = [[false, 0, 60], [false, 0, 60, 1]];
+        $client = $this->seamed(10, true);
+
+        $this->assertFalse($client->get(self::SERVER . '/metadata'));
+
+        $this->assertCount(2, FakeCurl::$requests);
+        $this->assertSame([], $client->streamRequests, 'not sent on the fallback');
+        $this->assertTrue($client->failedOnCertificate());
+        $this->assertStringContainsString('redirect', $client->requestFailureAdvice('/metadata'));
+    }
 }
