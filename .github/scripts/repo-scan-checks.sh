@@ -5,7 +5,7 @@
 #
 #   1. PHPCompatibility at config.json's php-version-min, as the scan runs it. A newer constant or
 #      function is an error even behind a defined()/function_exists() guard, and the scan removes
-#      phpcs:ignore comments before it runs, so neither helps.
+#      phpcs:ignore comments before it runs, so neither helps (hence --ignore-annotations).
 #   2. No @psalm-taint-escape: the scan reports every one as an error (ExternalModules.Misc.PsalmAttribute).
 #   3. No constructor in the module class (ExternalModules.Misc.Constructor), the class REDCap
 #      loads: <last part of config.json's namespace>.php at the module root.
@@ -43,7 +43,7 @@ test_version="$(echo "$min" | cut -d. -f1,2)-"
 echo "== PHPCompatibility, testVersion $test_version"
 emacs=$(mktemp)
 # shellcheck disable=SC2086 # $php may be a command with arguments
-if ! $php "$root/vendor/bin/phpcs" -s --standard=PHPCompatibility --runtime-set testVersion "$test_version" \
+if ! $php "$root/vendor/bin/phpcs" -s --ignore-annotations --standard=PHPCompatibility --runtime-set testVersion "$test_version" \
         --extensions=php --basepath="$shipped" --report-full --report-emacs="$emacs" "$shipped"; then
     status=1
 fi
