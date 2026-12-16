@@ -10,10 +10,11 @@ namespace AEHRC\PedigreeEditorExternalModule;
  * body as HTML. Invalid UTF-8 is replaced rather than failing the encoding.
  *
  * The flags are literal in each call so Psalm can see JSON_HEX_TAG | JSON_HEX_AMP remove the html
- * taint itself; it doesn't model the quote flags, hence has_quotes.
+ * taint itself. It doesn't model the quote flags; where that matters, CI's Psalm plugin
+ * (psalm/ExplicitTaintEscapes.php) says what these functions escape, not an annotation here, which
+ * REDCap's module scan would reject.
  *
  * @param mixed $body
- * @psalm-taint-escape has_quotes
  * @throws \JsonException
  */
 function json_for_response($body): string
@@ -30,7 +31,6 @@ function json_for_response($body): string
  * throwing (an error response is already being sent).
  *
  * @param array<string, mixed> $body
- * @psalm-taint-escape has_quotes
  */
 function json_error_body(array $body): string
 {
@@ -49,8 +49,6 @@ function json_error_body(array $body): string
  * same JSON, but nothing in it can run as script even if a browser renders it as HTML. Invalid
  * UTF-8 is replaced.
  *
- * @psalm-taint-escape html
- * @psalm-taint-escape has_quotes
  */
 function fhir_response_for_browser(string $body): ?string
 {

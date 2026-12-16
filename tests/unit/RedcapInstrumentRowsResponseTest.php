@@ -63,6 +63,16 @@ class RedcapInstrumentRowsResponseTest extends TestCase
         $this->assertSame(['status' => 200, 'body' => self::ANSWERS, 'log' => false], Response::forImport($read, 'abc', 2, true));
     }
 
+    public function testTheRecordAskedForIsNeverUsedToFindTheRow(): void
+    {
+        // Only the stored name the read gives finds a row, so a ref is never built from request
+        // input (it would reach the endpoint's JSON through Psalm's view of encode()). A read
+        // without a stored name - which readPedigreeInstrumentRows() only gives when no row can be
+        // there - finds nothing, even under the name asked for.
+        $read = $this->read(Response::OK, [self::REF => self::ANSWERS], null);
+        $this->assertError(404, 'Not Found', $this->import($read, true), false);
+    }
+
     public function testImportReportsTheRowsOfARecordThatsGoneAsMissing(): void
     {
         $read = $this->read(Response::RECORD_GONE, [], null);

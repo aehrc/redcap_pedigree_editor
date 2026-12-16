@@ -12,8 +12,15 @@
             <directory name="vendor"/>
             <directory name="stubs"/>
             <directory name="open-pedigree"/>
+            <directory name="psalm"/>
         </ignoreFiles>
     </projectFiles>
+
+    <!-- What a few of the module's own functions escape, in place of @psalm-taint-escape (which
+         REDCap's module scan rejects) - see the plugin's docblock. -->
+    <plugins>
+        <plugin filename="psalm/ExplicitTaintEscapes.php"/>
+    </plugins>
 
     <stubs>
         <file name="stubs/redcap-em-framework.phpstub"/>

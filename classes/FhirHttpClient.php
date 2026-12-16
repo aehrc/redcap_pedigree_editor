@@ -455,11 +455,7 @@ class FhirHttpClient
         if ($this->followRedirects) {
             curl_setopt($curl, CURLOPT_MAXREDIRS, 10);
             // (http and https only - not ftp and the like, which libcurl would otherwise follow too)
-            if (defined('CURLOPT_REDIR_PROTOCOLS_STR')) {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS_STR, 'http,https');
-            } else {
-                curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-            }
+            curl_setopt($curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
             if ($isPost) {
                 // (a POST stays a POST, body and all, on a 301 or 302, as browsers don't but a token request
                 // needs; on a 303 libcurl makes it a GET, as HTTP says; 307 and 308 keep it anyway)

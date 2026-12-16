@@ -4,6 +4,8 @@ namespace AEHRC\PedigreeEditorExternalModule\Tests;
 
 use PHPUnit\Framework\TestCase;
 
+use function AEHRC\PedigreeEditorExternalModule\pedigree_editor_format_browser_error_message;
+
 require_once __DIR__ . '/../../TerminologyErrorFormatter.php';
 
 /**
